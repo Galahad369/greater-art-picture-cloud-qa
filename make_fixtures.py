@@ -3,6 +3,8 @@ import argparse
 import json
 from pathlib import Path
 import random
+import re
+from statistics import median
 import subprocess
 
 
@@ -12,6 +14,7 @@ SOURCE_FRAMES = FPS * SECONDS
 SIDE = 16
 GRID = SIDE * SIDE
 DELAYED = {"shift-500ms.mp4": FPS // 2, "shift-27s.mp4": FPS * 27}
+WORKER_DELAYS = {"shift-250ms.mp4": FPS // 4, "shift-1000ms.mp4": FPS, "shift-1500ms.mp4": FPS * 3 // 2}
 
 
 def pictures(seed, count):
@@ -63,16 +66,53 @@ def mean_pixel_difference(a, b):
     return sum(abs(x - y) for x, y in zip(a, b, strict=True)) / len(a)
 
 
+def compare_workers(log):
+    rows = [dict(item.split("=", 1) for item in line.split())
+            for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("pair=")]
+    expected_order = [(pair, workers) for pair in range(1, 6)
+                      for workers in ((1, 2) if pair % 2 else (2, 1))]
+    order = [(int(row["pair"]), int(row["workers"])) for row in rows]
+    if order != expected_order or len({int(row["pid"]) for row in rows}) != 10:
+        raise ValueError("Expected five alternating pairs and ten different app processes")
+    for row in rows:
+        frames = [int(value) for value in row["retained"].split(",")]
+        hashes = row["hashes"].split(",")
+        if (row["peak"] != row["workers"] or len(frames) != 6 or min(frames) <= 0
+                or len(hashes) != 6 or any(not re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes)):
+            raise ValueError(f"Missing concurrency or frame evidence: pair {row['pair']}")
+    reference_evidence = {key: rows[0][key] for key in ("retained", "offsetsUs", "hashes")}
+    for serial, parallel in zip(rows[::2], rows[1::2], strict=True):
+        if any(row[key] != value for row in (serial, parallel) for key, value in reference_evidence.items()):
+            raise ValueError(f"Frame evidence or offsets changed in pair {serial['pair']}")
+        arms = {int(row["workers"]): row for row in (serial, parallel)}
+        print(f"pair={serial['pair']} serial_ms={arms[1]['analysisMs']} two_workers_ms={arms[2]['analysisMs']}")
+    timings = [[int(row["analysisMs"]) for row in rows if int(row["workers"]) == workers]
+               for workers in (1, 2)]
+    for workers, times in enumerate(timings, 1):
+        print(f"workers={workers} analysis_median_ms={median(times)} analysis_slowest_ms={max(times)}")
+    improvement = 100 * (1 - median(timings[1]) / median(timings[0]))
+    print(f"SYNTHETIC_FRAME_PARITY=PASS retained={rows[0]['retained']} offsets_us={rows[0]['offsetsUs']}")
+    print(f"SYNTHETIC_MEDIAN_REDUCTION_PCT={improvement:.2f} "
+          f"verdict={'MEETS_SYNTHETIC_TARGET' if improvement >= 20 else 'BELOW_SYNTHETIC_TARGET'}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="A new directory for the four generated MP4s")
-    out = parser.parse_args().directory
+    parser.add_argument("--workers", action="store_true", help="Generate three extra related videos for worker testing")
+    parser.add_argument("--compare-workers", action="store_true", help="Compare the ten records in a benchmark log")
+    args = parser.parse_args()
+    if args.compare_workers:
+        compare_workers(args.directory)
+        return
+    out = args.directory
     out.mkdir()
 
     source = pictures(seed=1907, count=SOURCE_FRAMES)
     encode(out / "reference.mp4", source)
     decoded = decode_checked(out / "reference.mp4", SOURCE_FRAMES)
-    for i, (name, delay) in enumerate(DELAYED.items()):
+    delays = DELAYED | WORKER_DELAYS if args.workers else DELAYED
+    for i, (name, delay) in enumerate(delays.items()):
         encode(out / name, pictures(seed=6043 + i, count=delay) + source)
         copied = decode_checked(out / name, SOURCE_FRAMES + delay)
         correct = mean_pixel_difference(decoded, copied[delay * GRID:])
@@ -86,7 +126,7 @@ def main():
     difference = mean_pixel_difference(decoded, unrelated)
     if difference < 30:
         raise ValueError("The negative control is not unrelated")
-    print(f"unrelated.mp4: same-time pixel difference={difference:.2f}; four generated clips verified")
+    print(f"unrelated.mp4: same-time pixel difference={difference:.2f}; {len(delays) + 2} generated clips verified")
 
 
 if __name__ == "__main__":

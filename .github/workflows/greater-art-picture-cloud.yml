@@ -2,6 +2,14 @@ name: Greater Art synthetic picture check
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Synthetic smoke or five paired one-versus-two-worker trials
+        type: choice
+        options:
+          - smoke
+          - workers
+        default: smoke
 
 permissions:
   contents: read
@@ -12,6 +20,7 @@ jobs:
     timeout-minutes: 35
     env:
       GA_PROBE_SOURCE: f04d3344a6ac2a9c3879474d47fa488313b0f863
+      GA_PROBE_MODE: ${{ inputs.mode }}
     steps:
       - name: Read the diagnostic kit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
