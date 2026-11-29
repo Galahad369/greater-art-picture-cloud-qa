@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_OS:-} != Linux || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+  echo "This diagnostic runs only on an isolated GitHub-hosted Linux runner." >&2
+  exit 2
+fi
+
+kit=$(cd -- "$(dirname -- "$0")" && pwd)
+source_root="${GITHUB_WORKSPACE:?}/greater-art-source"
+android_project="$source_root/greater-art"
+sdk="${ANDROID_HOME:?}"
+image='system-images;android-36;google_apis;x86_64'
+adb="$sdk/platform-tools/adb"
+emulator="$sdk/emulator/emulator"
+sdkmanager=$(command -v sdkmanager || printf '%s' "$sdk/cmdline-tools/latest/bin/sdkmanager")
+avdmanager=$(command -v avdmanager || printf '%s' "$sdk/cmdline-tools/latest/bin/avdmanager")
+apk="$android_project/app/build/outputs/apk/debug/app-debug.apk"
+test_apk="$android_project/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
+probe='com.local.listentomusic.playback.CloudPictureProbeTest'
+
+sha=$(git -C "$source_root" rev-parse HEAD)
+[[ $sha == "${GA_PROBE_SOURCE:?}" ]]
+[[ -z $(git -C "$source_root" status --porcelain) ]]
+printf 'PROBE_SOURCE=%s (diagnostic debug APKs only)\n' "$sha"
+for tool in "$sdkmanager" "$avdmanager" "$adb" "$emulator"; do test -x "$tool"; done
+command -v ffmpeg ffprobe python3 java >/dev/null
+
+# Access only this disposable runner's KVM device; fail instead of falling
+# back to instruction emulation and returning misleading timings.
+if [[ ! -c /dev/kvm ]]; then
+  echo "This runner has no /dev/kvm. No emulator timing was collected." >&2
+  exit 3
+fi
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+  sudo chgrp "$(id -gn)" /dev/kvm
+  sudo chmod g+rw /dev/kvm
+fi
+[[ -r /dev/kvm && -w /dev/kvm ]]
+"$emulator" -accel-check
+"$emulator" -version
+printf 'VCPUS=%s\n' "$(nproc)"
+df -h "${RUNNER_TEMP:?}"
+
+scratch=$(mktemp -d "$RUNNER_TEMP/ga-picture.XXXXXXXX")
+export ANDROID_AVD_HOME="$scratch/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
+test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
+[[ ! -e "$test_assets" && ! -e "$test_source" ]]
+python3 -B "$kit/make_fixtures.py" "$test_assets"
+install -m 0644 "$kit/CloudPictureProbeTest.kt" "$test_source"
+sha256sum "$test_assets/"*.mp4
+
+# Build before booting to avoid simultaneous Gradle and emulator memory use.
+(
+  cd "$android_project"
+  bash ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
+)
+sha256sum "$apk" "$test_apk"
+
+if [[ ! -f "$sdk/system-images/android-36/google_apis/x86_64/package.xml" ]]; then
+  "$sdkmanager" --install "$image"
+fi
+avd_name='ga_cloud_picture_api36'
+printf 'no\n' | "$avdmanager" create avd --name "$avd_name" --package "$image"
+mem_kib=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+printf 'PREBOOT_AVAILABLE_KIB=%s\n' "$mem_kib"
+if (( mem_kib < 5 * 1024 * 1024 )); then
+  echo "Less than 5 GiB available for the 4 GiB diagnostic emulator." >&2
+  exit 4
+fi
+
+serial='emulator-5554'
+"$emulator" -avd "$avd_name" -port 5554 -accel on -cores 3 -memory 4096 -gpu software \
+  -no-window -no-audio -no-boot-anim -no-snapshot >"$scratch/boot.log" 2>&1 &
+emu_pid=$!
+finish() {
+  local status=$?
+  if (( status != 0 )); then tail -n 45 "$scratch/boot.log" >&2 || true; fi
+  kill "$emu_pid" 2>/dev/null || true
+  wait "$emu_pid" 2>/dev/null || true
+  return "$status"
+}
+trap finish EXIT
+
+deadline=$((SECONDS + 300))
+while [[ $(timeout 8s "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true) != 1 ]]; do
+  kill -0 "$emu_pid" || exit 5
+  if (( SECONDS >= deadline )); then echo "Emulator boot timed out." >&2; exit 5; fi
+  sleep 2
+done
+[[ $("$adb" -s "$serial" emu avd name | head -n 1 | tr -d '\r') == "$avd_name" ]]
+[[ $("$adb" -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r') == 36 ]]
+[[ $("$adb" -s "$serial" shell getprop ro.product.cpu.abi | tr -d '\r') == x86_64 ]]
+"$adb" -s "$serial" install "$apk"
+"$adb" -s "$serial" install "$test_apk"
+
+timeout 240s "$adb" -s "$serial" shell am instrument -w -e gaCloudPicture generated-only \
+  -e class "$probe" "$component" | tr -d '\r' | tee "$scratch/instrumentation.log"
+"$adb" -s "$serial" logcat -d -s 'GA-CloudPicture:I' 'GA-StackPictureDecode:I'
+grep -Eq '^OK \(2 tests\)[[:space:]]*$' "$scratch/instrumentation.log"
+echo "SYNTHETIC_CLOUD_SMOKE_PASS (not the owned A55 and not an optimized APK verification)"
