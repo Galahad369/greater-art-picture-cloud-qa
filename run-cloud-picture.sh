@@ -44,11 +44,22 @@ if [[ ! -x "$emulator" ]]; then
   "$sdkmanager" --install emulator
 fi
 "$emulator" -accel-check
-"$emulator" -version
+packages=()
+# The emulator links against the PulseAudio client even with -no-audio.
+if ! ldconfig -p | grep 'libpulse\.so\.0' >/dev/null; then
+  packages+=(libpulse0)
+fi
 if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-  echo "Installing FFmpeg on this runner."
+  packages+=(ffmpeg)
+fi
+if (( ${#packages[@]} > 0 )); then
+  printf 'Installing runner packages: %s\n' "${packages[*]}"
   sudo apt-get -q update
-  sudo env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install ffmpeg
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install "${packages[@]}"
+fi
+if ! "$emulator" -version; then
+  ldd "$sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64" >&2 || true
+  exit 2
 fi
 for tool in ffmpeg ffprobe python3 java; do
   command -v "$tool" >/dev/null || { echo "Missing runner tool: $tool" >&2; exit 2; }
