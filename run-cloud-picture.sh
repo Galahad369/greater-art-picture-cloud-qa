@@ -24,8 +24,9 @@ sha=$(git -C "$source_root" rev-parse HEAD)
 [[ $sha == "${GA_PROBE_SOURCE:?}" ]]
 [[ -z $(git -C "$source_root" status --porcelain) ]]
 printf 'PROBE_SOURCE=%s (diagnostic debug APKs only)\n' "$sha"
-for tool in "$sdkmanager" "$avdmanager" "$adb" "$emulator"; do test -x "$tool"; done
-command -v ffmpeg ffprobe python3 java >/dev/null
+for tool in "$sdkmanager" "$avdmanager" "$adb"; do
+  [[ -x "$tool" ]] || { echo "Missing runner SDK tool: $tool" >&2; exit 2; }
+done
 
 # Access only this disposable runner's KVM device; fail instead of falling
 # back to instruction emulation and returning misleading timings.
@@ -38,8 +39,20 @@ if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   sudo chmod g+rw /dev/kvm
 fi
 [[ -r /dev/kvm && -w /dev/kvm ]]
+if [[ ! -x "$emulator" ]]; then
+  echo "Installing the Android emulator on this runner."
+  "$sdkmanager" --install emulator
+fi
 "$emulator" -accel-check
 "$emulator" -version
+if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+  echo "Installing FFmpeg on this runner."
+  sudo apt-get -q update
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install ffmpeg
+fi
+for tool in ffmpeg ffprobe python3 java; do
+  command -v "$tool" >/dev/null || { echo "Missing runner tool: $tool" >&2; exit 2; }
+done
 printf 'VCPUS=%s\n' "$(nproc)"
 df -h "${RUNNER_TEMP:?}"
 
