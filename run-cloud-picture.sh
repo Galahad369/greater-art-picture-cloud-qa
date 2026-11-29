@@ -20,8 +20,9 @@ test_apk="$android_project/app/build/outputs/apk/androidTest/debug/app-debug-and
 component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 case "${GA_PROBE_MODE:-smoke}" in
-  smoke) fixture_options=() ;;
-  workers) fixture_options=(--workers) ;;
+  smoke) fixture_options=(); worker_load=off ;;
+  workers) fixture_options=(--workers); worker_load=idle ;;
+  workers-hd) fixture_options=(); worker_load=hd-playback ;;
   *) echo "Unsupported probe mode." >&2; exit 2 ;;
 esac
 
@@ -29,6 +30,11 @@ sha=$(git -C "$source_root" rev-parse HEAD)
 [[ $sha == "${GA_PROBE_SOURCE:?}" ]]
 [[ -z $(git -C "$source_root" status --porcelain) ]]
 printf 'PROBE_SOURCE=%s (diagnostic debug APKs only)\n' "$sha"
+free_kib=$(df -Pk "${RUNNER_TEMP:?}" | awk 'NR == 2 { print $4 }')
+if (( free_kib < 6 * 1024 * 1024 )); then
+  echo "Less than 6 GiB for SDK, debug build and generated fixtures." >&2
+  exit 4
+fi
 for tool in "$sdkmanager" "$avdmanager" "$adb"; do
   [[ -x "$tool" ]] || { echo "Missing runner SDK tool: $tool" >&2; exit 2; }
 done
@@ -79,6 +85,10 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
+if [[ $worker_load == hd-playback ]]; then
+  python3 -B "$kit/make_fixtures.py" --hd "$test_assets/hd"
+  sha256sum "$test_assets/hd/"*.mp4
+fi
 install -m 0644 "$kit/CloudPictureProbeTest.kt" "$test_source"
 sha256sum "$test_assets/"*.mp4
 
@@ -130,7 +140,7 @@ run_test() {
   local label="$1" success="$2"
   shift 2
   timeout 240s "$adb" -s "$serial" shell am instrument -w -e gaCloudPicture generated-only \
-    "$@" "$component" | tr -d '\r' | tee "$scratch/instrumentation-$label.log"
+    "$@" "$component" | tr -d '\r' | tee "$scratch/instrumentation-$label.log" || return $?
   grep -Fxq "$success" "$scratch/instrumentation-$label.log"
 }
 run_test smoke 'OK (2 tests)' -e class \
@@ -138,16 +148,21 @@ run_test smoke 'OK (2 tests)' -e class \
 "$adb" -s "$serial" logcat -d -s 'GA-CloudPicture:I' 'GA-StackPictureDecode:I'
 echo "SYNTHETIC_CLOUD_SMOKE_PASS (not the owned A55 and not an optimized APK verification)"
 
-if [[ ${GA_PROBE_MODE:-smoke} == workers ]]; then
+if [[ $worker_load != off ]]; then
   for pair in 1 2 3 4 5; do
     if (( pair % 2 )); then order=(1 2); else order=(2 1); fi
     for workers in "${order[@]}"; do
       # Process-cold, not storage-cold. Alternate order against guest cache bias.
       "$adb" -s "$serial" shell am force-stop com.local.listentomusic
-      run_test "p$pair-w$workers" 'OK (1 test)' -e class "$probe#quickWorkerProbe" \
-        -e gaWorkerPair "$pair" -e gaWorkerCount "$workers"
+      if ! run_test "p$pair-w$workers" 'OK (1 test)' -e class "$probe#quickWorkerProbe" \
+        -e gaWorkerPair "$pair" -e gaWorkerCount "$workers" -e gaWorkerLoad "$worker_load"; then
+        "$adb" -s "$serial" logcat -d -s 'GA-CloudPictureBench:I' 'GA-StackPictureDecode:I'
+        exit 6
+      fi
     done
   done
   "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudPictureBench:I' | tr -d '\r' | tee "$scratch/workers.log"
-  python3 -B "$kit/make_fixtures.py" --compare-workers "$scratch/workers.log"
+  compare_options=(--compare-workers)
+  if [[ $worker_load == hd-playback ]]; then compare_options+=(--hd); fi
+  python3 -B "$kit/make_fixtures.py" "${compare_options[@]}" "$scratch/workers.log"
 fi

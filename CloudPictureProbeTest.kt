@@ -1,9 +1,28 @@
 package com.local.listentomusic.playback
 
+import android.graphics.Canvas
+import android.graphics.Color
+import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import android.view.FrameMetrics
+import android.view.SurfaceView
+import android.view.View
+import android.view.Window
+import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.local.listentomusic.model.MediaFile
 import com.local.listentomusic.model.MediaKind
@@ -14,11 +33,13 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
@@ -33,6 +54,7 @@ import org.junit.Before
 import org.junit.Test
 
 /** Diagnostic overlay for the cloud runner only. This is not the owned A55 corpus. */
+@androidx.annotation.OptIn(UnstableApi::class)
 class CloudPictureProbeTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val files = mutableListOf<File>()
@@ -71,14 +93,28 @@ class CloudPictureProbeTest {
         val args = InstrumentationRegistry.getArguments()
         val workers = requireNotNull(args.getString("gaWorkerCount")).toInt()
         val pair = requireNotNull(args.getString("gaWorkerPair")).toInt()
+        val load = requireNotNull(args.getString("gaWorkerLoad"))
         require(workers in 1..2 && pair in 1..5)
-        val reference = fixture("reference.mp4", 36_000)
+        require(load == "idle" || load == "hd-playback")
+        val playback = if (load == "hd-playback") PlaybackProbe(fixture("hd/playback.mp4", 72_000)) else null
+        try {
+            benchmarkWorkers(pair, workers, load, playback)
+        } finally {
+            playback?.close()
+        }
+    }
+
+    private suspend fun benchmarkWorkers(pair: Int, workers: Int, load: String, playback: PlaybackProbe?) {
+        val hd = playback != null
+        val prefix = if (hd) "hd/" else ""
+        val duration = if (hd) 72_000L else 36_000L
+        val reference = fixture("${prefix}reference.mp4", duration)
         val targets = listOf(
-            fixture("shift-500ms.mp4", 36_500) to 500_000.0,
-            fixture("shift-250ms.mp4", 36_250) to 250_000.0,
-            fixture("unrelated.mp4", 36_000) to null,
-            fixture("shift-1000ms.mp4", 37_000) to 1_000_000.0,
-            fixture("shift-1500ms.mp4", 37_500) to 1_500_000.0,
+            fixture("${prefix}shift-500ms.mp4", duration + 500) to 500_000.0,
+            fixture("${prefix}shift-250ms.mp4", duration + 250) to 250_000.0,
+            fixture("${prefix}unrelated.mp4", duration) to null,
+            fixture("${prefix}shift-1000ms.mp4", duration + 1_000) to 1_000_000.0,
+            fixture("${prefix}shift-1500ms.mp4", duration + 1_500) to 1_500_000.0,
         )
         val engine = StackPictureAlign(instrumentation.targetContext)
         // Both arms call the same decoder directly. This isolates the worker
@@ -99,6 +135,16 @@ class CloudPictureProbeTest {
         val permits = Semaphore(workers)
         val active = AtomicInteger()
         val peak = AtomicInteger()
+        val idleStart = if (playback != null) {
+            playback.start()
+            delay(500)
+            playback.snapshot()
+        } else null
+        val idleEnd = if (playback != null) {
+            delay(2_000)
+            playback.snapshot()
+        } else null
+        Log.i("GA-CloudPictureBench", "begin pair=$pair workers=$workers load=$load")
         withTimeout(45_000L) {
             val analysisContext = currentCoroutineContext()
             val start = SystemClock.elapsedRealtime()
@@ -128,6 +174,11 @@ class CloudPictureProbeTest {
                 }?.offsetUs
             }
             val elapsed = SystemClock.elapsedRealtime() - start
+            val playbackEvidence = if (playback != null) {
+                val after = playback.snapshot()
+                val idle = requireNotNull(idleEnd)
+                " " + idle.reportSince(requireNotNull(idleStart), "idle") + " " + after.reportSince(idle, "scan")
+            } else ""
             assertEquals("Both configured worker counts must actually be exercised", workers, peak.get())
             for ((index, target) in targets.withIndex()) {
                 val expected = target.second
@@ -135,13 +186,125 @@ class CloudPictureProbeTest {
                 else assertEquals("Known offset for ${target.first.name}", expected, requireNotNull(offsets[index]), 2_000.0)
             }
             val evidence = listOf(primary) + results
+            if (hd) assertTrue("Every clip must use three disjoint windows", evidence.all {
+                it.windows.size == 3 && it.windows.zipWithNext().all { (a, b) -> a.endUs < b.startUs }
+            })
             val frames = evidence.joinToString(",") { it.frames.size.toString() }
             val hashes = evidence.joinToString(",") { fingerprint(it) }
             val found = offsets.joinToString(",") { it?.toString() ?: "null" }
             Log.i("GA-CloudPictureBench", "pair=$pair workers=$workers pid=${Process.myPid()} peak=${peak.get()} " +
-                "analysisMs=$elapsed referenceMs=${referenceEnd - start} companionMs=${companionsEnd - startCompanions} " +
-                "retained=$frames offsetsUs=$found hashes=$hashes")
+                "load=$load analysisMs=$elapsed referenceMs=${referenceEnd - start} " +
+                "companionMs=${companionsEnd - startCompanions} retained=$frames offsetsUs=$found hashes=$hashes" +
+                playbackEvidence)
         }
+    }
+
+    /** A separate native video and moving widget, not the actual Stack UI. */
+    private class PlaybackProbe(private val file: MediaFile) {
+        private val observer = HandlerThread("ga-frame-observer").apply { start() }
+        private val firstFrame = CompletableDeferred<Unit>()
+        private val metricsLock = Any()
+        private var ui = 0
+        private var lateUi = 0
+        private var missingUi = 0
+        private val releaseGaps = AtomicInteger()
+        private var lastReleaseNs = 0L // video renderer thread only
+        private var buffering = 0 // main thread only
+        private var view: PlayerView? = null
+        private var player: ExoPlayer? = null
+        private var host: ActivityScenario<ComponentActivity>? = null
+        private val frameListener = Window.OnFrameMetricsAvailableListener { _, frame, missing ->
+            val deadline = frame.getMetric(FrameMetrics.DEADLINE)
+            val total = frame.getMetric(FrameMetrics.TOTAL_DURATION)
+            synchronized(metricsLock) {
+                missingUi += missing
+                if (deadline > 0 && total >= 0 && frame.getMetric(FrameMetrics.FIRST_DRAW_FRAME) == 0L) {
+                    ui++
+                    if (total >= deadline) lateUi++
+                }
+            }
+        }
+
+        suspend fun start() {
+            val scenario = ActivityScenario.launch(ComponentActivity::class.java)
+            host = scenario
+            scenario.onActivity { activity ->
+                val video = PlayerView(activity).also { view = it }
+                video.useController = false
+                video.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                check(video.videoSurfaceView is SurfaceView) { "Expected native video surface" }
+                val marker = object : View(activity) {
+                    override fun onDraw(canvas: Canvas) {
+                        canvas.drawColor(if (SystemClock.uptimeMillis() % 1_000 < 500) Color.CYAN else Color.MAGENTA)
+                        postInvalidateOnAnimation()
+                    }
+                }
+                activity.window.addOnFrameMetricsAvailableListener(frameListener, Handler(observer.looper))
+                activity.setContentView(FrameLayout(activity).apply {
+                    addView(video, FrameLayout.LayoutParams(-1, -1))
+                    addView(marker, FrameLayout.LayoutParams(48, 48))
+                })
+                val exo = ExoPlayer.Builder(activity).build().also { player = it }
+                video.player = exo
+                exo.addListener(object : Player.Listener {
+                    override fun onRenderedFirstFrame() { firstFrame.complete(Unit) }
+                    override fun onPlayerError(error: PlaybackException) { firstFrame.completeExceptionally(error) }
+                    override fun onPlaybackStateChanged(state: Int) {
+                        if (state == Player.STATE_BUFFERING) buffering++
+                    }
+                })
+                exo.setVideoFrameMetadataListener { _, _, _, _ ->
+                    val now = System.nanoTime()
+                    if (lastReleaseNs != 0L && now - lastReleaseNs > 250_000_000L) releaseGaps.incrementAndGet()
+                    lastReleaseNs = now
+                }
+                exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(file.path))))
+                exo.prepare()
+                exo.play()
+            }
+            withTimeout(15_000L) { firstFrame.await() }
+        }
+
+        fun snapshot(): Counts {
+            var result: Counts? = null
+            requireNotNull(host).onActivity {
+                val exo = requireNotNull(player)
+                check(exo.isPlaying && exo.playerError == null) { "Playback stopped during the measurement" }
+                val format = requireNotNull(exo.videoFormat)
+                check(format.width == 1920 && format.height == 1080) { "Playback changed the source video size" }
+                val decoder = requireNotNull(exo.videoDecoderCounters)
+                decoder.ensureUpdated()
+                result = synchronized(metricsLock) {
+                    Counts(SystemClock.elapsedRealtime(), exo.currentPosition, decoder.renderedOutputBufferCount,
+                        decoder.droppedBufferCount, ui, lateUi, missingUi, buffering, releaseGaps.get())
+                }
+            }
+            return requireNotNull(result)
+        }
+
+        fun close() {
+            try {
+                host?.use { scenario ->
+                    scenario.onActivity { activity ->
+                        activity.window.removeOnFrameMetricsAvailableListener(frameListener)
+                        view?.player = null
+                        player?.release()
+                    }
+                }
+            } finally {
+                observer.quitSafely()
+            }
+        }
+    }
+
+    private data class Counts(val ms: Long, val position: Long, val rendered: Int, val dropped: Int,
+        val ui: Int, val missed: Int, val missing: Int, val bufs: Int, val gaps: Int) {
+        fun reportSince(before: Counts, prefix: String) =
+            "${prefix}Ms=${ms - before.ms} ${prefix}Position=${position - before.position} " +
+                "${prefix}Rendered=${rendered - before.rendered} ${prefix}Dropped=${dropped - before.dropped} " +
+                "${prefix}Ui=${ui - before.ui} ${prefix}Missed=${missed - before.missed} " +
+                "${prefix}Missing=${missing - before.missing} ${prefix}Buffer=${bufs - before.bufs} " +
+                "${prefix}Gaps=${gaps - before.gaps}"
     }
 
     private fun fingerprint(samples: StackPictureSamples): String {

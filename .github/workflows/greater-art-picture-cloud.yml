@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Synthetic smoke or five paired one-versus-two-worker trials
+        description: Synthetic smoke, paired worker trials, or paired 1080p trials during playback
         type: choice
         options:
           - smoke
           - workers
+          - workers-hd
         default: smoke
 
 permissions:
