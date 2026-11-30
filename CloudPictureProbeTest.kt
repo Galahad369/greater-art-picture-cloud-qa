@@ -2479,6 +2479,10 @@ class CloudDirectAvcStackTest {
     @Test fun quickReviewAndApplyInMainActivity() {
         check(InstrumentationRegistry.getArguments().getString("gaCloudPicture") == "generated-only" &&
             Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64" && Build.VERSION.SDK_INT == 36)
+        val arm = InstrumentationRegistry.getArguments().getString("gaStackJankArm")
+        check(arm == null || arm in setOf("close", "apply"))
+        val settleMs = if (arm == null) 2_000L else 5_000L
+        if (arm != null) Log.i(tag, "STACK_JANK_ARM arm=$arm pid=${Process.myPid()}")
         val prefs = AppPreferences(context)
         val previous = runBlocking {
             val saved = prefs.current()
@@ -2595,13 +2599,13 @@ class CloudDirectAvcStackTest {
                     hashes += reader.selectedHash(windows, input.frames)
                     StackPictureSamples(windows, input.frames, setOf("direct-avc-low-cpu"), emptySet())
                 }
-                val stats = StackVideoStats(player, window)
+                val stats = StackVideoStats(player, window, arm != null)
                 stats.attach()
                 try {
                     val align = compose.onNodeWithText("Align by picture").assertIsDisplayed()
                     Thread.sleep(500)
                     val idleStart = stats.snapshot()
-                    Thread.sleep(2_000)
+                    Thread.sleep(settleMs)
                     val scanStart = stats.snapshot()
                     val tap = SystemClock.elapsedRealtime()
                     deadline.set(System.nanoTime() + 45_000_000_000L)
@@ -2643,21 +2647,26 @@ class CloudDirectAvcStackTest {
                     }
                     check(offsets() == original && playingAll())
                     val apply = compose.onNodeWithTag("STACK_ALIGNMENT_APPLY").assertTextContains("Apply timing (4)")
+                    val action = if (arm == "close") compose.onNodeWithText("Close").assertIsDisplayed() else apply
+                    val shouldApply = arm != "close"
+                    val expectedOffsets = if (shouldApply) applied else original
                     val applyStart = stats.snapshot()
                     val applyAt = SystemClock.elapsedRealtime()
-                    apply.performClick()
-                    await("Apply completed and all six voices and video resumed", 10_000) {
-                        StackAlignmentController.state.value.applied && playingAll() && stats.lastVideoMs.get() > applyAt
+                    action.performClick()
+                    if (!shouldApply) compose.onNodeWithTag("STACK_ALIGNMENT_STATUS").assertDoesNotExist()
+                    await("Review dismissal completed and all six voices and video continued", 10_000) {
+                        StackAlignmentController.state.value.applied == shouldApply &&
+                            playingAll() && stats.lastVideoMs.get() > applyAt
                     }
                     val resumeMs = SystemClock.elapsedRealtime() - applyAt
                     val applyEnd = stats.snapshot()
-                    check(offsets() == applied && StackPlayback.state.value.slots.all { it.alignmentScale == 1.0 })
-                    compose.onNodeWithText("Timing applied: 4/5", substring = true).assertIsDisplayed()
+                    check(offsets() == expectedOffsets && StackPlayback.state.value.slots.all { it.alignmentScale == 1.0 })
+                    if (shouldApply) compose.onNodeWithText("Timing applied: 4/5", substring = true).assertIsDisplayed()
                     compose.onNodeWithText("Align by picture").assertIsDisplayed()
                     val postStart = stats.snapshot()
-                    Thread.sleep(2_000)
+                    Thread.sleep(settleMs)
                     val postEnd = stats.snapshot()
-                    check(playingAll() && offsets() == applied)
+                    check(playingAll() && offsets() == expectedOffsets)
                     Log.i(tag, "STACK_AVC_POST applyPause=${applyEnd.pauses - applyStart.pauses} " +
                         "postPause=${postEnd.pauses - postStart.pauses} " +
                         applyEnd.counts.reportSince(applyStart.counts, "apply") + " " +
@@ -2670,6 +2679,18 @@ class CloudDirectAvcStackTest {
                         "seekNs=${reads.sumOf { it.seekNs }} decodeNs=${reads.sumOf { it.decodeNs }} " +
                         "lumaNs=${reads.sumOf { it.lumaNs }} " +
                         "proposedUs=${proposed.us()} appliedUs=${offsets().us()} evidence=${hashes.joinToString(",")}")
+                    if (arm != null) {
+                        Thread.sleep(settleMs)
+                        val settledEnd = stats.snapshot()
+                        check(playingAll() && offsets() == expectedOffsets)
+                        Thread.sleep(350) // Allow callbacks for frames started before the last boundary to arrive.
+                        Log.i(tag, "STACK_JANK_SETTLED pause=${settledEnd.pauses - postEnd.pauses} " +
+                            settledEnd.counts.reportSince(postEnd.counts, "settled"))
+                        stats.reportWindow("idle", idleStart, scanStart)
+                        stats.reportWindow("scan", scanStart, scanEnd)
+                        stats.reportWindow("post", postStart, postEnd)
+                        stats.reportWindow("settled", postEnd, settledEnd)
+                    }
                 } finally {
                     stats.close()
                 }
@@ -2747,11 +2768,15 @@ class CloudDirectAvcStackTest {
         }
     }
 
-    private data class Sample(val counts: CloudPictureProbeTest.Counts, val pauses: Int)
+    private data class Sample(val counts: CloudPictureProbeTest.Counts, val pauses: Int, val nanos: Long)
 
-    private inner class StackVideoStats(private val player: ExoPlayer, private val window: Window) {
+    private data class UiTiming(val startNs: Long, val budgetNs: Long, val totalNs: Long, val delayNs: Long,
+        val layoutNs: Long, val drawNs: Long, val syncNs: Long, val gpuNs: Long, val swapNs: Long)
+
+    private inner class StackVideoStats(private val player: ExoPlayer, private val window: Window, private val detail: Boolean) {
         private val worker = HandlerThread("ga-stack-frame-metrics").apply { start() }
         private val metricsLock = Any()
+        private val uiTimings = ArrayList<UiTiming>()
         private var ui = 0
         private var late = 0
         private var missing = 0
@@ -2773,6 +2798,13 @@ class CloudDirectAvcStackTest {
                 if (limit > 0 && total >= 0 && frame.getMetric(FrameMetrics.FIRST_DRAW_FRAME) == 0L) {
                     ui++
                     if (total >= limit) late++
+                    if (detail && uiTimings.size < 8_000) {
+                        uiTimings += UiTiming(frame.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP), limit, total,
+                            frame.getMetric(FrameMetrics.UNKNOWN_DELAY_DURATION),
+                            frame.getMetric(FrameMetrics.LAYOUT_MEASURE_DURATION), frame.getMetric(FrameMetrics.DRAW_DURATION),
+                            frame.getMetric(FrameMetrics.SYNC_DURATION), frame.getMetric(FrameMetrics.GPU_DURATION),
+                            frame.getMetric(FrameMetrics.SWAP_BUFFERS_DURATION))
+                    }
                 }
             }
         }
@@ -2796,8 +2828,30 @@ class CloudDirectAvcStackTest {
             counters.ensureUpdated()
             synchronized(metricsLock) {
                 Sample(CloudPictureProbeTest.Counts(SystemClock.elapsedRealtime(), player.currentPosition,
-                    counters.renderedOutputBufferCount, counters.droppedBufferCount, ui, late, missing, buffering, gaps.get()), pauses)
+                    counters.renderedOutputBufferCount, counters.droppedBufferCount, ui, late, missing, buffering, gaps.get()),
+                    pauses, System.nanoTime())
             }
+        }
+        fun reportWindow(phase: String, before: Sample, after: Sample) {
+            val measured = synchronized(metricsLock) {
+                check(uiTimings.size < 8_000)
+                uiTimings.filter { it.startNs in before.nanos until after.nanos }
+            }
+            check(measured.size >= 12) { "Not enough intended-vsync measurements for $phase: ${measured.size}" }
+            fun percentile(percent: Int, field: (UiTiming) -> Long): Long {
+                val sorted = measured.map(field).sorted()
+                return sorted[(percent * sorted.size + 99) / 100 - 1]
+            }
+            val missed = measured.count { it.totalNs >= it.budgetNs }
+            val p95 = listOf("total" to UiTiming::totalNs, "budget" to UiTiming::budgetNs,
+                "mainDelay" to UiTiming::delayNs, "layout" to UiTiming::layoutNs, "draw" to UiTiming::drawNs,
+                "sync" to UiTiming::syncNs, "gpu" to UiTiming::gpuNs, "swap" to UiTiming::swapNs)
+                .joinToString(" ") { (name, field) -> "${name}P95Ns=${percentile(95, field)}" }
+            Log.i(tag, "STACK_JANK_WINDOW phase=$phase frames=${measured.size} late=$missed " +
+                "durationMs=${(after.nanos - before.nanos) / 1_000_000} " +
+                "overrunP50Ns=${percentile(50) { it.totalNs - it.budgetNs }} " +
+                "overrunP95Ns=${percentile(95) { it.totalNs - it.budgetNs }} " +
+                "gpuSamples=${measured.count { it.gpuNs > 0 }} $p95")
         }
         fun close() {
             try {

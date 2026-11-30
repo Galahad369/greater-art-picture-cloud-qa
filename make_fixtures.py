@@ -1817,7 +1817,10 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
 
 
 def verify_direct_stack(log):
-    lines = log.read_text(encoding="utf-8").splitlines()
+    stack_ui_receipts(log.read_text(encoding="utf-8").splitlines())
+
+
+def stack_ui_receipts(lines, action="apply"):
     def receipt(label):
         records = [dict(token.split("=", 1) for token in line.split()[1:])
                    for line in lines if line.startswith(label + " ")]
@@ -1831,7 +1834,8 @@ def verify_direct_stack(log):
         "view": "MainActivity", "notesScope": "generated", "owner": "BACKGROUND", "source": "1920x1080",
         "voices": "6", "beforeUnmatchedUs": "125000", "packets": "5004", "outputs": "5004", "scored": "4896",
         "proposedUs": "500000,250000,null,1000000,1500000",
-        "appliedUs": "null,500000,250000,125000,1000000,1500000",
+        "appliedUs": "null,500000,250000,125000,1000000,1500000" if action == "apply"
+                     else "null,null,null,125000,null,null",
         "evidence": ",".join(P38_STACK_HASHES),
     }
     if any(result.get(key) != value for key, value in expected.items()):
@@ -1857,13 +1861,67 @@ def verify_direct_stack(log):
         raise ValueError("Missing actual Apply recovery evidence")
     # Production uses a bounded group start gate. Keep the resync interval
     # separate from uninterrupted scan and settled playback.
-    apply_ok = recovery <= 3_000 and int(post["applyPause"]) <= 1 and int(post["applyPosition"]) >= -120
+    apply_ok = (recovery <= 3_000 and int(post["applyPause"]) <= (1 if action == "apply" else 0) and
+                int(post["applyPosition"]) >= -120)
     ui_rates = {phase: int(values[phase + "Missed"]) / int(values[phase + "Ui"])
                 for phase, values in (("idle", video), ("scan", video), ("post", post))}
     ui_ok = all(ui_rates[phase] <= ui_rates["idle"] + .10 for phase in ("scan", "post"))
-    print(f"STACK_AVC_UI_SCREEN accuracy=true video={str(video_ok).lower()} "
+    print(f"STACK_AVC_UI_SCREEN action={action} accuracy=true video={str(video_ok).lower()} "
           f"apply={str(apply_ok).lower()} ui={str(ui_ok).lower()} "
           + " ".join(f"{phase}MissedPct={rate * 100:.2f}" for phase, rate in ui_rates.items()))
+    return result["pid"], video_ok, apply_ok
+
+
+def compare_stack_jank(log):
+    blocks = log.read_text(encoding="utf-8").split("STACK_JANK_ARM ")
+    if len(blocks) != 3:
+        raise ValueError("Missing or duplicate fresh-process Stack jank arms")
+    stats = {}
+    clean_transport = True
+    pids = set()
+    for action, block in zip(("close", "apply"), blocks[1:], strict=True):
+        start, *lines = block.splitlines()
+        pid, video_ok, outcome_ok = stack_ui_receipts(lines, action)
+        if start != f"arm={action} pid={pid}" or pid in pids:
+            raise ValueError("Stack Review comparison mixed arms or reused an app process")
+        pids.add(pid)
+        settled, = [dict(token.split("=", 1) for token in line.split()[1:])
+                    for line in lines if line.startswith("STACK_JANK_SETTLED ")]
+        clean_transport &= video_ok and outcome_ok and settled["pause"] == "0" and steady_surface_playback(settled, "settled")
+        windows = [dict(token.split("=", 1) for token in line.split()[1:])
+                   for line in lines if line.startswith("STACK_JANK_WINDOW ")]
+        phases = ("idle", "scan", "post", "settled")
+        if tuple(row["phase"] for row in windows) != phases:
+            raise ValueError("Require intended-vsync evidence through settled playback in both arms")
+        rates = {}
+        for row in windows:
+            phase = row["phase"]
+            duration, frames, late, gpu = (int(row[key]) for key in ("durationMs", "frames", "late", "gpuSamples"))
+            if not (frames >= 12 and 0 <= late <= frames and 0 <= gpu <= frames and
+                    int(row["overrunP50Ns"]) <= int(row["overrunP95Ns"]) and int(row["budgetP95Ns"]) > 0 and
+                    (0 < duration <= 46_000 if phase == "scan" else 4_950 <= duration <= 6_000)):
+                raise ValueError(f"Incomparable Stack frame timings: {action} {phase}")
+            rates[phase] = 100 * late / frames
+            print(f"STACK_JANK_METRICS arm={action} missedPct={rates[phase]:.2f} "
+                  + " ".join(f"{key}={value}" for key, value in row.items()))
+        stats[action] = rates
+    close, apply = stats["close"], stats["apply"]
+    stable = clean_transport and abs(close["idle"] - apply["idle"]) <= 10 and abs(close["scan"] - apply["scan"]) <= 10
+    changes = {name: [values[phase] - values["idle"] for phase in ("post", "settled")]
+               for name, values in stats.items()}
+    if not stable:
+        result = "unmatched-load"
+    elif all(delta > 10 for phase_deltas in changes.values() for delta in phase_deltas):
+        result = "both-arms"
+    elif all(c <= 10 and a > 10 and a - c >= 10
+             for c, a in zip(changes["close"], changes["apply"], strict=True)):
+        result = "apply-linked"
+    elif all(delta <= 10 for phase_deltas in changes.values() for delta in phase_deltas):
+        result = "not-reproduced"
+    else:
+        result = "mixed"
+    print(f"STACK_JANK_SCREEN result={result} cleanTransport={str(clean_transport).lower()} "
+          + " ".join(f"{arm}PostDelta={d[0]:.2f} {arm}SettledDelta={d[1]:.2f}" for arm, d in changes.items()))
 
 
 def verify_review_receipt(path, phase):
@@ -1925,6 +1983,7 @@ def main():
     parser.add_argument("--verify-direct-avc-android", choices=["candidate", "pair"], help="Check Android Quick and native playback receipts")
     parser.add_argument("--prepare-direct-avc-stack", action="store_true", help="Stage the P38 reader for the actual hosted Stack screen")
     parser.add_argument("--verify-direct-avc-stack", action="store_true", help="Require exact Quick, Review, Apply and production playback evidence")
+    parser.add_argument("--compare-stack-jank", action="store_true", help="Compare Close versus Apply under the same real Stack workload")
     parser.add_argument("--direct-avc-low-cpu", action="store_true", help="Require all six P37 evidence hashes")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
@@ -1967,6 +2026,9 @@ def main():
         return
     if args.verify_direct_avc_stack:
         verify_direct_stack(args.directory)
+        return
+    if args.compare_stack_jank:
+        compare_stack_jank(args.directory)
         return
     if args.verify_direct_avc_android:
         verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair",

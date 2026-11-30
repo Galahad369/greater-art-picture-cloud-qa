@@ -39,6 +39,7 @@ case "$mode" in
   direct-avc-android) fixture_options=(); worker_load=off; direct_android=default ;;
   direct-avc-android-low-cpu) fixture_options=(); worker_load=off; direct_android=low-cpu ;;
   direct-avc-stack-ui) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  direct-avc-stack-jank) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -373,15 +374,27 @@ if [[ $direct_android != off ]]; then
     "$adb" -s "$serial" shell dumpsys package com.local.listentomusic | awk '
       /android.permission.POST_NOTIFICATIONS: granted=false/ && /USER_SET/ && /USER_FIXED/ { denied=1 }
       END { exit !denied }'
-    "$adb" -s "$serial" shell am force-stop com.local.listentomusic
     flow='com.local.listentomusic.playback.CloudDirectAvcStackTest#quickReviewAndApplyInMainActivity'
-    if ! run_test direct-avc-stack-ui 'OK (1 test)' -e class "$flow"; then
-      "$adb" -s "$serial" logcat -d -s 'GA-DirectAvcStack:I' 'GA-StackPictureDecode:I' 'GreaterArtSurface:D' 'AndroidRuntime:E' | tail -n 120
-      "$adb" -s "$serial" shell dumpsys window | awk '/mCurrentFocus=|mFocusedApp=|mShowingLockscreen=/' | tail -n 6
-      exit 6
+    run_stack() {
+      local label=$1
+      shift
+      "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+      if ! run_test "$label" 'OK (1 test)' -e class "$flow" "$@"; then
+        "$adb" -s "$serial" logcat -d -s 'GA-DirectAvcStack:I' 'GA-StackPictureDecode:I' 'GreaterArtSurface:D' 'AndroidRuntime:E' | tail -n 120
+        "$adb" -s "$serial" shell dumpsys window | awk '/mCurrentFocus=|mFocusedApp=|mShowingLockscreen=/' | tail -n 6
+        exit 6
+      fi
+    }
+    stack_receipt=--verify-direct-avc-stack
+    if [[ $mode == direct-avc-stack-jank ]]; then
+      run_stack stack-jank-close -e gaStackJankArm close
+      run_stack stack-jank-apply -e gaStackJankArm apply
+      stack_receipt=--compare-stack-jank
+    else
+      run_stack direct-avc-stack-ui
     fi
     "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' | tee "$scratch/direct-stack.log"
-    python3 -B "$kit/make_fixtures.py" --verify-direct-avc-stack "$scratch/direct-stack.log"
+    python3 -B "$kit/make_fixtures.py" "$stack_receipt" "$scratch/direct-stack.log"
     exit 0
   fi
   for name in reference shift-500ms shift-250ms unrelated shift-1000ms shift-1500ms edited-offsets; do
