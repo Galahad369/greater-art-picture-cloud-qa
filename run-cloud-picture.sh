@@ -27,6 +27,7 @@ case "$mode" in
   workers-hd) fixture_options=(); worker_load=hd-playback ;;
   decoder-reference) fixture_options=(); worker_load=off; route_cases=(reference) ;;
   decoder-companions) fixture_options=(); worker_load=off; route_cases=(conflicting matched) ;;
+  decoder-complete-quick) fixture_options=(); worker_load=off ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-playback) fixture_options=(); worker_load=off ;;
   review-freshness) fixture_options=(); worker_load=off ;;
@@ -127,7 +128,7 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == wider-reuse || $mode == wider-playback || $mode == stack-flow ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == wider-reuse || $mode == wider-playback || $mode == stack-flow ]]; then
   hd_options=(--hd)
   if [[ $mode == decoder-reference || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
   if [[ $mode == decoder-companions || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
@@ -145,6 +146,12 @@ if [[ $mode == wider-reuse || $mode == wider-playback ]]; then
 else
   # The extra tests depend on observation hooks installed only in Wider mode.
   sed '/^\/\/ GA_CLOUD_WIDER_ONLY/,$d' "$kit/CloudPictureProbeTest.kt" >"$test_source"
+fi
+if [[ $mode == decoder-complete-quick ]]; then
+  decoder_source='greater-art/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt'
+  python3 -B "$kit/make_fixtures.py" --prepare-complete-quick "$source_root/$decoder_source"
+  [[ $(git -C "$source_root" diff --name-only) == "$decoder_source" ]]
+  sha256sum "$test_source" "$source_root/$decoder_source"
 fi
 if [[ $mode == stack-flow ]]; then
   python3 -B "$kit/make_fixtures.py" --prepare-stack-flow "$scratch"
@@ -217,6 +224,31 @@ run_test smoke 'OK (2 tests)' -e class \
   "$probe#quickFindsKnownOffsetAndRejectsUnrelated,$probe#widerFindsKnownOffsetOutsideQuick"
 "$adb" -s "$serial" logcat -d -s 'GA-CloudPicture:I' 'GA-StackPictureDecode:I'
 echo "SYNTHETIC_CLOUD_SMOKE_PASS (not the owned A55 and not an optimized APK verification)"
+
+if [[ $mode == decoder-complete-quick ]]; then
+  quick_log() {
+    "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudQuickFull:I' | tr -d '\r' | tee "$scratch/quick-full.log"
+  }
+  for pair in 1 2 3 4 5; do
+    if (( pair % 2 )); then order=(local platform); else order=(platform local); fi
+    for route in "${order[@]}"; do
+      "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+      if ! run_test "full-quick-$pair-$route" 'OK (1 test)' -e class "$probe#completeQuickRouteProbe" \
+        -e gaRoutePair "$pair" -e gaDecoderRoute "$route"; then
+        quick_log
+        "$adb" -s "$serial" logcat -d -s 'GA-StackPictureDecode:I' 'GA-CloudCleanup:I' 'AndroidRuntime:E'
+        exit 6
+      fi
+    done
+    # Even a true timeout leaves a receipt. Run its other arm before deciding
+    # if this six-clip workload qualifies for the five-pair comparison.
+    if (( pair == 1 || pair == 5 )); then
+      quick_log
+      python3 -B "$kit/make_fixtures.py" --compare-complete-quick "$pair" "$scratch/quick-full.log"
+    fi
+  done
+  exit 0
+fi
 
 if [[ $mode == stack-flow ]]; then
   stack_test='com.local.listentomusic.playback.CloudStackPictureFlowTest#pictureScanKeepsVideoMovingAndAppliesOnlyTheReviewedOffset'

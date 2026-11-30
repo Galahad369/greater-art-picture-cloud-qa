@@ -1253,3 +1253,65 @@ diff --git a/greater-art/app/src/main/java/com/local/listentomusic/ui/StackScree
                  uiText(language, "Playback resumes after analysis", "分析後繼續播放"),
                  Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
 GA_STACK_FLOW_PATCH_END */
+
+/* GA_COMPLETE_QUICK_TEST_BEGIN
+    @Test fun completeQuickRouteProbe(): Unit = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val route = requireNotNull(args.getString("gaDecoderRoute"))
+        val pair = requireNotNull(args.getString("gaRoutePair")).toInt()
+        require(route in listOf("local", "platform") && pair in 1..5)
+        val reference = fixture("hd/reference.mp4", 72_000)
+        val companions = listOf(
+            fixture("hd/shift-500ms.mp4", 72_500),
+            fixture("hd/shift-250ms.mp4", 72_250),
+            fixture("hd/unrelated.mp4", 72_000),
+            fixture("hd/shift-1000ms.mp4", 73_000),
+            fixture("hd/shift-1500ms.mp4", 73_500),
+        )
+        val playback = PlaybackProbe(fixture("hd/playback.mp4", 72_000))
+        val engine = StackPictureAlign(instrumentation.targetContext)
+        val reads = mutableListOf<StackPictureSamples>()
+        val progress = mutableListOf<Int>()
+        var readMs = 0L
+        var readAttempts = 0
+        engine.cloudQuickPreferLocal = route == "local"
+        engine.cloudQuickReadObserver = { result, elapsed ->
+            readMs += elapsed
+            readAttempts++
+            if (result is StackPictureReadResult.Ready) reads += result.samples
+        }
+        val receipt = try {
+            playback.start()
+            delay(500)
+            val idleStart = playback.snapshot()
+            delay(2_000)
+            val scanStart = playback.snapshot()
+            Log.i("GA-CloudQuickFull", "begin pair=$pair route=$route pid=${Process.myPid()}")
+            val start = SystemClock.elapsedRealtime()
+            val result = engine.estimateAll(reference, companions, StackPictureSearch.QUICK, progress::add)
+            val elapsed = SystemClock.elapsedRealtime() - start
+            val scanEnd = playback.snapshot()
+            val selected = reads.joinToString(",") { it.frames.size.toString() }.ifEmpty { "-" }
+            val hashes = reads.joinToString(",") { fingerprint(it, includeCodecs = false) }.ifEmpty { "-" }
+            val codecs = reads.flatMap { it.decoderNames }.distinct().sorted().joinToString(",").ifEmpty { "-" }
+            val windows = reads.count { clip ->
+                clip.windows.size == 3 && clip.windows.zipWithNext().all { (a, b) -> a.endUs < b.startUs }
+            }
+            val offsets = companions.joinToString(",") {
+                result.matches[it.path]?.takeIf { match -> match.confident }?.offsetUs.toString()
+            }
+            val failures = result.failures.values.joinToString(",").ifEmpty { "-" }
+            "pair=$pair route=$route pid=${Process.myPid()} analysisMs=$elapsed readMs=$readMs " +
+                "nonReadMs=${elapsed - readMs} progress=${progress.joinToString(",").ifEmpty { "-" }} " +
+                "timeout=${result.quickTimedOut} failures=$failures readAttempts=$readAttempts " +
+                "separate=$windows retained=$selected rawOutputs=${engine.cloudQuickRawOutputs} " +
+                "fallbacks=${reads.sumOf { it.fallbackWindows.size }} codec=$codecs " +
+                "evidence=$hashes offsetsUs=$offsets source=1920x1080 " +
+                scanStart.reportSince(idleStart, "idle") + " " + scanEnd.reportSince(scanStart, "scan")
+        } finally {
+            playback.close()
+        }
+        Log.i("GA-CloudQuickFull", receipt)
+    }
+
+GA_COMPLETE_QUICK_TEST_END */

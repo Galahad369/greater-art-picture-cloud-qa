@@ -454,6 +454,116 @@ def verify_stack_flow_receipt(path, phase):
     print(f"STACK_FLOW_{phase.upper()}=QUALIFIED " + records[-1])
 
 
+def complete_quick_source(source):
+    """Instrument exact whole-scan entry point, without changing the matcher."""
+    def replace(before, after):
+        nonlocal source
+        if source.count(before) != 1:
+            raise ValueError("Complete Quick overlay does not match the pinned source")
+        source = source.replace(before, after, 1)
+
+    replace(
+        "    data class Result(val matches:",
+        """    internal var cloudQuickPreferLocal = true
+    internal var cloudQuickReadObserver: ((StackPictureReadResult, Long) -> Unit)? = null
+    internal var cloudQuickRawOutputs = 0
+        private set
+
+    private suspend fun cloudQuickRead(file: MediaFile, search: StackPictureSearch,
+        reference: List<StackPictureWindow>? = null): StackPictureReadResult {
+        val observer = cloudQuickReadObserver ?: return readSamples(file, search, reference)
+        val start = SystemClock.elapsedRealtime()
+        return readSamples(file, search, reference, allowLocalAvc = cloudQuickPreferLocal).also {
+            observer(it, SystemClock.elapsedRealtime() - start)
+        }
+    }
+
+    data class Result(val matches:""",
+    )
+    replace("val referenceRead = readSamples(primary, search)",
+            "val referenceRead = cloudQuickRead(primary, search)")
+    replace("when (val read = readSamples(file, search, reference.windows))",
+            "when (val read = cloudQuickRead(file, search, reference.windows))")
+    replace("                val time = info.presentationTimeUs\n",
+            "                val time = info.presentationTimeUs\n"
+            "                if (info.size > 0 && cloudQuickReadObserver != null) cloudQuickRawOutputs++\n")
+    return source
+
+
+def prepare_complete_quick(decoder):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise ValueError("Complete Quick tests run only in the disposable GitHub runner")
+    project = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
+    package = "com/local/listentomusic/playback"
+    if decoder.resolve() != project / f"app/src/main/java/{package}/StackPictureAlign.kt":
+        raise ValueError("Expected the staged decoder source only")
+    test = project / f"app/src/androidTest/java/{package}/CloudPictureProbeTest.kt"
+    kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
+    start, end = "/* GA_COMPLETE_QUICK_TEST_BEGIN\n", "\nGA_COMPLETE_QUICK_TEST_END */"
+    if kit.count(start) != 1 or kit.count(end) != 1:
+        raise ValueError("Missing or duplicate complete Quick test")
+    body = kit.split(start, 1)[1].split(end, 1)[0]
+    tests = test.read_text(encoding="utf-8")
+    anchor = "    @Test fun quickWorkerProbe"
+    if tests.count(anchor) != 1 or "fun completeQuickRouteProbe" in tests:
+        raise ValueError("Unexpected staged test source")
+    overlaid = complete_quick_source(decoder.read_text(encoding="utf-8"))
+    decoder.write_text(overlaid, encoding="utf-8")
+    test.write_text(tests.replace(anchor, body + anchor, 1), encoding="utf-8")
+
+
+def compare_complete_quick(log, pairs):
+    rows = bench_rows(log)
+    expected_order = [(pair, route) for pair in range(1, pairs + 1)
+                      for route in (("local", "platform") if pair % 2 else ("platform", "local"))]
+    if ([(int(row["pair"]), row["route"]) for row in rows] != expected_order
+            or len({row["pid"] for row in rows}) != len(rows)):
+        raise ValueError("Missing, repeated or non-alternating process-cold Quick trials")
+    qualified = True
+    for row in rows:
+        expected_codec = {"local": "c2.android.avc.decoder", "platform": "c2.goldfish.h264.decoder"}
+        offsets = row["offsetsUs"].split(",")
+        nominal = [500_000, 250_000, None, 1_000_000, 1_500_000]
+        matches = len(offsets) == len(nominal) and all(
+            observed == "null" if target is None else observed != "null" and abs(float(observed) - target) <= 2_000
+            for observed, target in zip(offsets, nominal, strict=True)
+        )
+        retained = [] if row["retained"] == "-" else [int(count) for count in row["retained"].split(",")]
+        hashes = row["evidence"].split(",")
+        validate_playback(row)
+        complete = (row["progress"] == "0,1,2,3,4,5" and row["readAttempts"] == "6"
+                    and row["timeout"] == "false" and row["failures"] == "-" and row["source"] == "1920x1080"
+                    and row["separate"] == "6" and row["fallbacks"] == "0"
+                    and row["codec"] == expected_codec[row["route"]]
+                    and matches and len(retained) == 6 and all(count > 0 for count in retained)
+                    and len(hashes) == 6 and all(re.fullmatch(r"[a-f0-9]{64}", digest) for digest in hashes)
+                    and int(row["rawOutputs"]) >= sum(retained)
+                    and 0 < int(row["analysisMs"]) <= 45_000
+                    and int(row["readMs"]) > 0 and int(row["nonReadMs"]) >= 0
+                    and int(row["readMs"]) + int(row["nonReadMs"]) == int(row["analysisMs"]))
+        print(f"QUICK_FULL_TRIAL pair={row['pair']} route={row['route']} qualified={complete} "
+              f"analysisMs={row['analysisMs']} progress={row['progress']} timeout={row['timeout']} "
+              f"failures={row['failures']} codec={row['codec']} offsetsUs={row['offsetsUs']} "
+              f"rawOutputs={row['rawOutputs']} retained={row['retained']}")
+        qualified &= complete
+    if not qualified:
+        raise ValueError("A full six-clip Quick arm did not qualify; no speedup can be inferred")
+    parity_fields = ("evidence", "retained", "offsetsUs")
+    if any(any(row[key] != rows[0][key] for key in parity_fields) for row in rows[1:]):
+        raise ValueError("Decoder routes or trials did not retain identical picture evidence and offsets")
+    print(f"QUICK_FULL_IDENTICAL_EVIDENCE_PAIRS={pairs}")
+    if pairs == 5:
+        medians = {}
+        for route in ("local", "platform"):
+            arm = [row for row in rows if row["route"] == route]
+            times = [int(row["analysisMs"]) for row in arm]
+            medians[route] = median(times)
+            print(f"QUICK_FULL_TIMING route={route} medianMs={medians[route]} slowestMs={max(times)}")
+            print_playback(arm, f"quick-full-{route}")
+        gain = 100 * (1 - medians["platform"] / medians["local"])
+        print(f"QUICK_FULL_REDUCTION_PCT={gain:.2f} target20={'MET' if gain >= 20 else 'NOT_MET'}")
+
+
 def verify_review_receipt(path, phase):
     suite = ET.parse(path).getroot()
     if any(suite.attrib.get(key) != value for key, value in
@@ -496,7 +606,15 @@ def main():
     parser.add_argument("--verify-review-receipt", choices=["baseline", "candidate"], help="Require the intended red or green Apply test")
     parser.add_argument("--prepare-stack-flow", action="store_true", help="Stage the real Stack flow and generated fixtures")
     parser.add_argument("--verify-stack-flow", choices=["baseline", "candidate"], help="Require actual native Stack receipt")
+    parser.add_argument("--prepare-complete-quick", action="store_true", help="Add observation hooks in disposable Quick decoder")
+    parser.add_argument("--compare-complete-quick", type=int, choices=[1, 5], help="Qualify whole-scan evidence")
     args = parser.parse_args()
+    if args.prepare_complete_quick:
+        prepare_complete_quick(args.directory)
+        return
+    if args.compare_complete_quick:
+        compare_complete_quick(args.directory, args.compare_complete_quick)
+        return
     if args.prepare_stack_flow:
         prepare_stack_flow(args.directory)
         return
