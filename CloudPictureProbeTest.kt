@@ -1102,6 +1102,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -1222,7 +1223,7 @@ class CloudStackPictureFlowTest {
         }
     }
 
-    private fun mountStack(files: List<MediaFile>, controller: MediaController) {
+    private fun mountStack(files: List<MediaFile>, controller: MediaController, keepHostAwake: Boolean = false) {
         check(files.all { mediaReadable(context, it) }) { "Stack test clips are not readable" }
         compose.setContent {
             MaterialTheme {
@@ -1232,6 +1233,7 @@ class CloudStackPictureFlowTest {
                         factory = {
                             PlayerView(it).apply {
                                 useController = false
+                                keepScreenOn = keepHostAwake
                                 resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                                 player = controller
                                 surface = requireNotNull(videoSurfaceView as? SurfaceView)
@@ -1366,7 +1368,7 @@ GA_STACK_FLOW_TEST_END */
             val primary = fixture("reference.mp4", 72_000)
             val companion = fixture("shift-500ms.mp4", 72_500)
             val files = listOf(primary, companion)
-            mountStack(files, controller)
+            mountStack(files, controller, keepHostAwake = true)
             onMain {
                 controller.addListener(listener)
                 check(StackPlayback.start(files))
@@ -1392,6 +1394,7 @@ GA_STACK_FLOW_TEST_END */
                 timedOut.proposal.isEmpty()) { "Did not reach the expected Quick time limit: ${timedOut.pictureFailures.values} ms=$quickMs" }
             check(probe.completed(primary) == 3 && probe.completed(companion) == 1)
             compose.onNodeWithText("Quick scan reached its time limit").assertExists()
+            Log.i("GA-CloudWiderFlow", "stage=quick-time-limit phase=$phase quickMs=$quickMs cut=8 completed=3,1")
             if (phase == "changed") {
                 // Mutate only our generated MediaStore copy. A valid trailing MP4 free box
                 // changes the byte identity without changing the encoded pictures.
@@ -1414,6 +1417,14 @@ GA_STACK_FLOW_TEST_END */
             val proposed = requireNotNull(review.proposal[companion.path]).offsetUs
             check(kotlin.math.abs(proposed - 500_000.0) <= 2_000.0)
             check(StackPlayback.state.value.slots.single { it.file.path == companion.path }.alignmentOffsetUs == null)
+            val interactive = context.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true
+            val reviewOwned = onMain { review.belongsTo(StackPlayback.state.value) }
+            Log.i("GA-CloudWiderFlow", "stage=pre-review phase=$phase interactive=$interactive owner=$reviewOwned " +
+                "proposedUs=$proposed widerMs=$widerMs")
+            check(interactive && reviewOwned) { "Wider review lost its foreground surface or session" }
+            compose.waitUntil(timeoutMillis = 8_000) {
+                compose.onAllNodesWithText("Review offsets").fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
+            }
             compose.onNodeWithText("Review offsets").performClick()
             compose.onNodeWithTag("STACK_ALIGNMENT_APPLY").performClick()
             await("Only the reviewed offset applied") { StackAlignmentController.state.value.applied }
