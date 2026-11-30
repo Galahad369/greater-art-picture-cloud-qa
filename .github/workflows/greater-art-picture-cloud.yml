@@ -19,6 +19,7 @@ on:
           - decoder-callbacks
           - decoder-platform-callbacks
           - direct-avc-host
+          - direct-avc-android
           - wider-reuse
           - wider-partial
           - wider-user-flow

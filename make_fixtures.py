@@ -1590,24 +1590,57 @@ cleanup:
 """
 
 
-def prepare_direct_avc(scratch):
+def direct_avc_payload(kit, label):
+    start, end = f"/* GA_DIRECT_AVC_{label}_BEGIN\n", f"\nGA_DIRECT_AVC_{label}_END */"
+    if kit.count(start) != 1 or kit.count(end) != 1:
+        raise ValueError(f"Missing or duplicated direct AVC {label}")
+    return kit.split(start, 1)[1].split(end, 1)[0] + "\n"
+
+
+def direct_avc_android_source(kit, source):
+    def splice(start, end, body):
+        nonlocal source
+        if source.count(start) != 1 or source.count(end) != 1:
+            raise ValueError("Unexpected direct AVC Android source anchor")
+        begin = source.index(start)
+        finish = source.index(end, begin)
+        source = source[:begin] + body + source[finish:]
+
+    source = source.replace("class CloudDirectAvcTest", "class CloudDirectAvcAndroidTest")
+    source = source.replace("/** Hosted Linux feasibility test, not an Android player test. */",
+                            "/** Synthetic Android playback and decode test; not the production Stack. */")
+    splice("import java.nio.file.Files", "import java.security.MessageDigest", "")
+    splice("import java.util.concurrent.TimeUnit", "import kotlin.math.roundToLong",
+           direct_avc_payload(kit, "ANDROID_IMPORTS"))
+    splice("    private val root: Path", "    private data class Read(",
+           direct_avc_payload(kit, "ANDROID_PLAYBACK") + "\n")
+    splice("    private fun read(name: String", "    private fun parse(",
+           direct_avc_payload(kit, "ANDROID_READER") + "\n")
+    return source.replace('@Test fun allSixUseTheSameEvidenceBudgetAndMatcher',
+                          'private fun allSixUseTheSameEvidenceBudgetAndMatcher').replace('println("DIRECT_AVC_', 'emit("DIRECT_AVC_')
+
+
+def prepare_direct_avc(scratch, android=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("The direct AVC probe is for the disposable hosted runner")
     if not scratch.resolve().is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve()):
         raise ValueError("Direct AVC staging must use task-owned runner scratch")
     project = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
-    tests = project / "app/src/test/java/com/local/listentomusic/playback"
+    tree = "androidTest" if android else "test"
+    tests = project / f"app/src/{tree}/java/com/local/listentomusic/playback"
     kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
-    start, end = "/* GA_DIRECT_AVC_JVM_BEGIN\n", "\nGA_DIRECT_AVC_JVM_END */"
-    if kit.count(start) != 1 or kit.count(end) != 1:
-        raise ValueError("Missing or duplicated direct AVC JVM probe")
+    source = direct_avc_payload(kit, "JVM")
+    if android:
+        source = direct_avc_android_source(kit, source)
+    name = "CloudDirectAvcAndroidTest.kt" if android else "CloudDirectAvcTest.kt"
     for path, body in [(scratch / "direct_avc.c", DIRECT_AVC_SOURCE),
-                       (tests / "CloudDirectAvcTest.kt", kit.split(start)[1].split(end)[0] + "\n")]:
+                       (tests / name, source)]:
         with path.open("x", encoding="utf-8") as output:
             output.write(body)
     # A conflicting edit across regions must not become a confident offset.
+    hd = project / "app/src/androidTest/assets/ga-cloud-picture/hd" if android else scratch / "hd"
     seed = pictures(1907, FPS * HD[2])
-    encode(scratch / "hd/edited-offsets.mp4", conflicting_pictures(seed), HD)
+    encode(hd / "edited-offsets.mp4", conflicting_pictures(seed), HD)
 
 
 def verify_direct_avc(path):
@@ -1615,7 +1648,11 @@ def verify_direct_avc(path):
     if (int(suite.get("tests", "0")) != 2 or int(suite.get("failures", "-1")) != 0 or
             int(suite.get("errors", "-1")) != 0 or int(suite.get("skipped", "-1")) != 0):
         raise ValueError("Direct decoder score or accuracy tests did not pass")
-    output = suite.findtext("system-out") or ""
+    row = direct_avc_receipt(suite.findtext("system-out") or "")
+    print(f"DIRECT_AVC_HOST_SCREEN androidHeadroom={str(int(row['totalNs']) <= 22_500_000_000).lower()}")
+
+
+def direct_avc_receipt(output):
     references = [dict(token.split("=", 1) for token in line.split()[1:])
                   for line in output.splitlines() if line.startswith("DIRECT_AVC_REFERENCE_PARITY ")]
     receipts = [dict(token.split("=", 1) for token in line.split()[1:])
@@ -1633,11 +1670,57 @@ def verify_direct_avc(path):
     if (row["packets"] != "5004" or row["outputs"] != "5004" or row["scored"] != "4896" or
             row["offsetsUs"] != "500000,250000,null,1000000,1500000" or
             not 0 < int(row["totalNs"]) <= 45_000_000_000):
-        raise ValueError("Incomplete six-clip host decode, wrong offset, or deadline miss")
+        raise ValueError("Incomplete six-clip decode, wrong offset, or deadline miss")
+    hashes = row["evidence"].split(",")
+    durations = [int(ns) for ns in row["readWallNs"].split(",")]
+    if (len(hashes) != 6 or hashes[0] != references[0]["selectedHash"] or
+            not all(re.fullmatch(r"[a-f0-9]{64}", digest) for digest in hashes) or
+            len(durations) != 6 or not all(ns > 0 for ns in durations) or
+            sum(durations) != int(row["nativeNs"]) or sum(durations) >= int(row["totalNs"])):
+        raise ValueError("Six independent read durations or scorer-input hashes are missing")
     for line in output.splitlines():
-        if line.startswith(("DIRECT_AVC_", "DIRECT_AVC_NEGATIVE")):
+        if line.startswith(("DIRECT_AVC_REFERENCE_PARITY ", "DIRECT_AVC_QUICK ", "DIRECT_AVC_NEGATIVE_CONTROLS=")):
             print(line)
-    print(f"DIRECT_AVC_HOST_SCREEN androidHeadroom={str(int(row['totalNs']) <= 22_500_000_000).lower()}")
+    return row
+
+
+def verify_direct_avc_android(log, baseline=False):
+    output = log.read_text(encoding="utf-8")
+    row = direct_avc_receipt(output)
+    def records(tag):
+        return [dict(token.split("=", 1) for token in line[len(tag):].split())
+                for line in output.splitlines() if line.startswith(tag)]
+    begins = records("DIRECT_AVC_ANDROID_BEGIN ")
+    playback = records("DIRECT_AVC_PLAYBACK ")
+    if len(begins) != 1 or len(playback) != 1:
+        raise ValueError("Missing Android playback observation")
+    play = playback[0]
+    validate_playback(play)
+    total_ms = int(row["totalNs"]) / 1_000_000
+    if (begins[0] != {"pid": play["pid"], "source": "1920x1080"} or play["source"] != "1920x1080" or
+            not 1_900 <= int(play["idleMs"]) <= 2_800 or
+            not 0 <= int(play["scanMs"]) - int(total_ms) <= 1_000):
+        raise ValueError("Android playback observation does not cover the exact Quick scan")
+    playing_ok = all(steady_surface_playback(play, phase) for phase in ("idle", "scan"))
+    print("DIRECT_AVC_PLAYBACK " + " ".join(f"{k}={v}" for k, v in play.items()))
+    print(f"DIRECT_AVC_ANDROID_SCREEN scanMs={total_ms:.3f} playable={str(playing_ok).lower()}")
+    if baseline:
+        base, = records("pair=1 route=local ")
+        validate_playback(base)
+        offsets = base["offsetsUs"].split(",")
+        expected = row["offsetsUs"].split(",")
+        pair_ok = (base["pid"] != play["pid"] and base["timeout"] == "false" and base["failures"] == "-" and
+                   base["progress"] == "0,1,2,3,4,5" and base["readAttempts"] == "6" and
+                   base["source"] == "1920x1080" and base["separate"] == "6" and
+                   base["fallbacks"] == "0" and base["codec"] == "c2.android.avc.decoder" and
+                   base["rawOutputs"] == "5004" and base["evidence"] == row["evidence"] and
+                   len(offsets) == len(expected) and all(
+                       actual == "null" if target == "null" else actual != "null" and float(actual) == int(target)
+                       for actual, target in zip(offsets, expected, strict=True)) and
+                   0 < int(base["analysisMs"]) <= 45_000 and playing_ok and
+                   all(steady_surface_playback(base, phase) for phase in ("idle", "scan")))
+        print(f"DIRECT_AVC_ANDROID_BASELINE analysisMs={base['analysisMs']} timeout={base['timeout']} "
+              f"progress={base['progress']} rawOutputs={base['rawOutputs']} matchedPair={str(pair_ok).lower()}")
 
 
 def verify_review_receipt(path, phase):
@@ -1695,6 +1778,8 @@ def main():
     parser.add_argument("--callback-codec", choices=["local", "platform"], default="local", help="Require the selected Android decoder route")
     parser.add_argument("--prepare-direct-avc", action="store_true", help="Stage the isolated direct AVC and unchanged-matcher probe")
     parser.add_argument("--verify-direct-avc", action="store_true", help="Verify the hosted native decode and matcher receipts")
+    parser.add_argument("--prepare-direct-avc-android", action="store_true", help="Stage the synthetic hosted Android decoder probe")
+    parser.add_argument("--verify-direct-avc-android", choices=["candidate", "pair"], help="Check Android Quick and native playback receipts")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
     parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
@@ -1727,6 +1812,12 @@ def main():
         return
     if args.verify_direct_avc:
         verify_direct_avc(args.directory)
+        return
+    if args.prepare_direct_avc_android:
+        prepare_direct_avc(args.directory, android=True)
+        return
+    if args.verify_direct_avc_android:
+        verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair")
         return
     if args.prepare_platform_workers:
         prepare_complete_quick(args.directory, platform_workers=True)
