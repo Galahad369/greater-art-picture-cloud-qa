@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Synthetic smoke, worker and decoder trials, or Wider frame-reuse parity
+        description: Synthetic picture checks, Wider frame reuse, or stale picture review
         type: choice
         options:
           - smoke
@@ -14,6 +14,7 @@ on:
           - decoder-companions
           - wider-reuse
           - wider-playback
+          - review-freshness
         default: smoke
 
 permissions:

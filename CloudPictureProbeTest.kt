@@ -730,3 +730,219 @@ class CloudWiderReuseProbeTest {
         return MediaFile(file.path, name, durationMs, file.length(), file.lastModified(), MediaKind.VIDEO)
     }
 }
+
+/* GA_REVIEW_ORACLE_BEGIN
+import com.local.listentomusic.model.MediaFile;
+import com.local.listentomusic.model.MediaKind;
+import com.local.listentomusic.playback.StackAlignment;
+import com.local.listentomusic.playback.StackAlignmentController;
+import com.local.listentomusic.playback.StackAlignmentMethod;
+import com.local.listentomusic.playback.StackAlignmentProgress;
+import com.local.listentomusic.playback.StackPlayback;
+import com.local.listentomusic.playback.StackSession;
+import com.local.listentomusic.playback.StackSlot;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import kotlin.Unit;
+import kotlin.jvm.functions.Function1;
+import kotlinx.coroutines.flow.MutableStateFlow;
+
+/** Same command-level oracle for the frozen baseline and the proposed picture guard. */
+public final class PictureReviewApplyOracle {
+    private static final StackAlignmentController CONTROLLER = StackAlignmentController.INSTANCE;
+    private static final StackPlayback PLAYBACK = StackPlayback.INSTANCE;
+    private static final String COMPANION = "companion";
+    private static final java.lang.reflect.Field PENDING = pendingField();
+    private static final java.lang.reflect.Method PUBLISH = playbackMethod("publish$", StackSession.class);
+    private static final java.lang.reflect.Method COMMAND = playbackMethod("setAlignmentsCommand$", Function1.class);
+
+    public static void main(String[] args) throws Exception {
+        var primary = file("primary", "content://mock/one", 8_000, 1, 0, 8_000, "Primary");
+        var original = file(COMPANION, "content://mock/two", 8_000, 1, 0, 8_000, "Companion");
+        var renamed = file(COMPANION, "content://mock/two", 8_000, 1, 0, 8_000, "New title");
+        var replaced = file(COMPANION, "content://mock/three", 8_000, 1, 0, 8_000, "Companion");
+        var rewritten = file(COMPANION, "content://mock/two", 9_000, 2, 0, 8_000, "Companion");
+        var reclip = file(COMPANION, "content://mock/two", 8_000, 1, 500, 8_500, "Companion");
+        var other = file("other", "content://mock/four", 8_000, 1, 0, 8_000, "Other");
+
+        var picture = pending(primary, original, StackAlignmentMethod.PICTURE, true);
+        var sound = pending(primary, original, StackAlignmentMethod.SOUND, false);
+        require("unchanged-picture", true, send(picture, session(primary, original, false, 0)));
+        require("title-only-edit", true, send(picture, session(primary, renamed, false, 0)));
+        require("new-playhead-position", true, send(picture, session(primary, original, true, 0)));
+        require("new-primary", false, send(picture, session(original, primary, false, 0)));
+        require("new-media-id", false, send(picture, session(primary, other, false, 0)));
+        require("stopped-stack", false, send(picture, new StackSession()));
+        require("existing-sound-guard", true, send(sound, session(primary, replaced, false, 0)));
+
+        int stale = 0;
+        stale += challenge("new-source", send(picture, session(primary, replaced, false, 0)));
+        stale += challenge("modified-media", send(picture, session(primary, rewritten, false, 0)));
+        stale += challenge("new-clip-bounds", send(picture, session(primary, reclip, false, 0)));
+        stale += challenge("new-effective-duration", send(picture, session(primary, original, false, 7_500)));
+        stale += challenge("missing-picture-snapshot", send(
+                pending(primary, original, StackAlignmentMethod.PICTURE, false),
+                session(primary, original, false, 0)));
+        System.out.println("STALE_PICTURE_COMMANDS=" + stale + "/5");
+        if (stale > 0) throw new AssertionError("A stale picture proposal reached the playback command");
+        System.out.println("PICTURE_REVIEW_COMMAND_ORACLE=PASS");
+    }
+
+    private static StackAlignmentProgress pending(MediaFile primary, MediaFile original,
+            StackAlignmentMethod method, boolean capture) throws Exception {
+        var constructors = Arrays.stream(StackAlignmentProgress.class.getConstructors())
+                .filter(c -> !c.isSynthetic() && c.getParameterCount() >= 15).toList();
+        if (constructors.size() != 1) throw new AssertionError("Unexpected review constructor");
+        var constructor = constructors.get(0);
+        Object[] values = {false, 1, 1, 1, false, primary.getPath(), List.of(primary.getPath(), COMPANION), method,
+                Map.of(COMPANION, new StackAlignment(0, 1.0, true, 1.0, 0.0, 1, 0.0)),
+                false, false, false, false, List.of(COMPANION), Map.of()};
+        if (constructor.getParameterCount() == 16) {
+            values = Arrays.copyOf(values, 16);
+            values[15] = capture ? List.of(primary, original) : List.of();
+        } else if (constructor.getParameterCount() != 15) {
+            throw new AssertionError("Unexpected review constructor arity");
+        }
+        return (StackAlignmentProgress) constructor.newInstance(values);
+    }
+
+    private static boolean send(StackAlignmentProgress pending, StackSession session) throws Exception {
+        var calls = new AtomicInteger();
+        Function1<Map<String, StackAlignment>, Unit> callback = items -> {
+            if (!items.equals(pending.getProposal())) throw new AssertionError("Proposal changed");
+            calls.incrementAndGet();
+            return Unit.INSTANCE;
+        };
+        COMMAND.invoke(PLAYBACK, callback);
+        @SuppressWarnings("unchecked")
+        var state = (MutableStateFlow<StackAlignmentProgress>) PENDING.get(CONTROLLER);
+        try {
+            PUBLISH.invoke(PLAYBACK, session);
+            state.setValue(pending);
+            CONTROLLER.apply();
+            boolean applied = calls.get() == 1;
+            if (calls.get() > 1 || applied != state.getValue().getApplied())
+                throw new AssertionError("Apply state and playback command differ");
+            if (!state.getValue().getProposal().isEmpty())
+                throw new AssertionError("Proposal should no longer be pending");
+            return applied;
+        } finally {
+            COMMAND.invoke(PLAYBACK, new Object[]{null});
+            PUBLISH.invoke(PLAYBACK, new StackSession());
+            CONTROLLER.discard();
+        }
+    }
+
+    private static MediaFile file(String id, String source, long size, long modified,
+            long start, long end, String label) throws Exception {
+        var constructor = Arrays.stream(MediaFile.class.getConstructors())
+                .filter(c -> !c.isSynthetic() && c.getParameterCount() >= 14).findFirst().orElseThrow();
+        Object[] values = {id, label, end - start, size, modified, MediaKind.VIDEO, source, start,
+                end, "", "", "", "", null};
+        if (constructor.getParameterCount() == 17) {
+            values = Arrays.copyOf(values, 17);
+            values[16] = "";
+        } else if (constructor.getParameterCount() != 14) {
+            throw new AssertionError("Unexpected MediaFile constructor");
+        }
+        return (MediaFile) constructor.newInstance(values);
+    }
+
+    private static java.lang.reflect.Field pendingField() {
+        try {
+            var field = StackAlignmentController.class.getDeclaredField("mutable");
+            field.setAccessible(true);
+            return field;
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("Cannot prepare the synthetic review state", error);
+        }
+    }
+
+    private static java.lang.reflect.Method playbackMethod(String prefix, Class<?> parameter) {
+        return Arrays.stream(StackPlayback.class.getDeclaredMethods())
+                .filter(m -> m.getName().startsWith(prefix) &&
+                        Arrays.equals(m.getParameterTypes(), new Class<?>[]{parameter}))
+                .findFirst().orElseThrow();
+    }
+
+    private static StackSession session(MediaFile primary, MediaFile copy, boolean playing, long resolved) {
+        var first = new StackSlot(primary, 1f, false, false, null, 0, 0, 1.0, null, false);
+        var second = new StackSlot(copy, 1f, false, false, null, resolved, 0, 1.0, null, false);
+        return new StackSession(List.of(first, second), primary.getPath(), playing ? 2000 : 0,
+                8000, playing, false, false, 0, 0);
+    }
+
+    private static void require(String label, boolean expected, boolean actual) {
+        System.out.printf("CONTROL %s expected=%s actual=%s%n", label, expected, actual);
+        if (actual != expected) throw new AssertionError("Preserved behavior changed: " + label);
+    }
+
+    private static int challenge(String label, boolean actual) {
+        System.out.printf("STALE %s expected=false actual=%s%n", label, actual);
+        return actual ? 1 : 0;
+    }
+}
+GA_REVIEW_ORACLE_END */
+
+/* GA_REVIEW_PATCH_BEGIN
+diff --git a/StackAlignmentController.kt b/StackAlignmentController.kt
+--- a/StackAlignmentController.kt
++++ b/StackAlignmentController.kt
+@@ -1,6 +1,7 @@
+ package com.local.listentomusic.playback
+ 
+ import android.content.Context
++import com.local.listentomusic.model.MediaFile
+ import com.local.listentomusic.model.MediaKind
+ import kotlinx.coroutines.CancellationException
+@@ -31,8 +32,26 @@ data class StackAlignmentProgress(val running: Boolean = false, val completed: Int = 0,
+     val quickPictureTimedOut: Boolean = false,
+     val eligiblePaths: List<String> = emptyList(),
+     val results: Map<String, StackAlignment> = emptyMap(),
+     val pictureFailures: Map<String, StackPictureFailure> = emptyMap(),
++    val pictureInputs: List<MediaFile> = emptyList(),
+ ) {
+-    internal fun belongsTo(session: StackSession): Boolean =
+-        session.active && primaryPath == session.primaryPath && paths == session.slots.map { it.file.path }
++    internal fun belongsTo(session: StackSession): Boolean {
++        if (!session.active || primaryPath != session.primaryPath) return false
++        if (method != StackAlignmentMethod.PICTURE) return paths == session.slots.map { it.file.path }
++        if (pictureInputs.size != paths.size || paths.size != session.slots.size) return false
++        return paths.indices.all { index ->
++            val slot = session.slots[index]
++            val file = slot.file
++            val captured = pictureInputs[index]
++            // The ID can outlive a replacement or new clipping range; a label edit is harmless.
++            paths[index] == file.path && captured.path == file.path &&
++                captured.sourcePath == file.sourcePath &&
++                captured.sizeBytes == file.sizeBytes &&
++                captured.modifiedMs == file.modifiedMs && captured.kind == file.kind &&
++                captured.clipStartMs == file.clipStartMs && captured.clipEndMs == file.clipEndMs &&
++                captured.durationMs == (slot.resolvedDurationMs.takeIf { it > 0L } ?: file.durationMs)
++        }
++    }
+ 
+     internal val canRetryPictureWider: Boolean
+@@ -74,12 +93,11 @@ object StackAlignmentController {
+         if (companions.isEmpty()) return
+         if (snapshot.playing) StackPlayback.pause()
+         val intent = StackPlayback.transportRevision
+-        fun unchanged() = StackPlayback.state.value.let {
+-            it.active && it.primaryPath == snapshot.primaryPath &&
+-                it.slots.map { slot -> slot.file.path } == snapshot.slots.map { slot -> slot.file.path }
+-        }
+-        mutable.value = StackAlignmentProgress(running = true, total = companions.size,
++        val initial = StackAlignmentProgress(running = true, total = companions.size,
+             primaryPath = snapshot.primaryPath, paths = snapshot.slots.map { it.file.path }, method = method,
+             widePictureSearch = pictureSearch == StackPictureSearch.WIDE,
+             eligiblePaths = companions.map { it.file.path },
+-            readingPictureReference = method == StackAlignmentMethod.PICTURE)
++            readingPictureReference = method == StackAlignmentMethod.PICTURE,
++            pictureInputs = if (method == StackAlignmentMethod.PICTURE) snapshot.slots.map { it.fileForAlignment() }
++                else emptyList())
++        fun unchanged() = initial.belongsTo(StackPlayback.state.value)
++        mutable.value = initial
+         job = scope.launch {
+GA_REVIEW_PATCH_END */

@@ -7,6 +7,7 @@ import random
 import re
 from statistics import median
 import subprocess
+import xml.etree.ElementTree as ET
 
 
 FPS = 24
@@ -366,6 +367,59 @@ internal data class CloudRawPicture(val timeUs: Long, val luma: ByteArray)
     return source
 
 
+def prepare_review(directory):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise ValueError("Review fixtures are restricted to the disposable GitHub runner")
+    source = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
+    tests = source / "app/src/test/java/com/local/listentomusic/playback"
+    kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
+    def section(name):
+        start = f"/* GA_REVIEW_{name}_BEGIN\n"
+        stop = f"\nGA_REVIEW_{name}_END */"
+        if kit.count(start) != 1 or kit.count(stop) != 1:
+            raise ValueError(f"Missing or duplicate fixture: {name}")
+        return kit.split(start, 1)[1].split(stop, 1)[0] + "\n"
+    tests.mkdir(parents=True, exist_ok=True)
+    with (tests / "PictureReviewApplyOracle.java").open("x", encoding="utf-8") as out:
+        out.write("package com.local.listentomusic.playback;\n\n" + section("ORACLE"))
+    with (tests / "CloudPictureReviewFreshnessTest.java").open("x", encoding="utf-8") as out:
+        out.write("""package com.local.listentomusic.playback;
+
+public final class CloudPictureReviewFreshnessTest {
+    @org.junit.Test public void rejectsStalePictureApply() throws Exception {
+        PictureReviewApplyOracle.main(new String[0]);
+    }
+}
+""")
+    with (directory / "picture-review-guard.patch").open("x", encoding="utf-8") as out:
+        out.write(section("PATCH"))
+
+
+def verify_review_receipt(path, phase):
+    suite = ET.parse(path).getroot()
+    if any(suite.attrib.get(key) != value for key, value in
+           {"tests": "1", "skipped": "0", "errors": "0", "failures": "1" if phase == "baseline" else "0"}.items()):
+        raise ValueError("Unit test receipt cannot establish the intended result")
+    cases = suite.findall("testcase")
+    if len(cases) != 1 or cases[0].attrib.get("name") != "rejectsStalePictureApply":
+        raise ValueError("The receipt is not for the exact review command test")
+    stdout = suite.findtext("system-out", default="")
+    if "CONTROL existing-sound-guard expected=true actual=true" not in stdout:
+        raise ValueError("The compatibility controls did not run")
+    if phase == "baseline":
+        failures = cases[0].findall("failure")
+        if (len(failures) != 1 or failures[0].attrib.get("type") != "java.lang.AssertionError"
+                or "A stale picture proposal reached the playback command" not in failures[0].attrib.get("message", "")
+                or "STALE_PICTURE_COMMANDS=5/5" not in stdout):
+            raise ValueError("Baseline did not fail on stale Apply")
+    elif "STALE_PICTURE_COMMANDS=0/5" not in stdout or "PICTURE_REVIEW_COMMAND_ORACLE=PASS" not in stdout:
+        raise ValueError("Candidate did not block stale Apply")
+    for line in stdout.splitlines():
+        if line.startswith(("CONTROL ", "STALE ", "STALE_PICTURE_COMMANDS=")):
+            print(f"phase={phase} {line}")
+    print(f"REVIEW_FRESHNESS_{phase.upper()}=QUALIFIED")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="New fixture directory or existing benchmark log")
@@ -379,7 +433,15 @@ def main():
     parser.add_argument("--companion-probe", action="store_true", help="Generate the +500 ms and conflicting-cut companions")
     parser.add_argument("--wider-fixtures", action="store_true", help="Generate the 60 fps off-phase Wider control")
     parser.add_argument("--overlay-wider", action="store_true", help="Instrument the disposable decoder for raw frame parity")
+    parser.add_argument("--prepare-review", action="store_true", help="Stage the pinned synthetic Apply test and patch")
+    parser.add_argument("--verify-review-receipt", choices=["baseline", "candidate"], help="Require the intended red or green Apply test")
     args = parser.parse_args()
+    if args.prepare_review:
+        prepare_review(args.directory)
+        return
+    if args.verify_review_receipt:
+        verify_review_receipt(args.directory, args.verify_review_receipt)
+        return
     if args.overlay_wider:
         if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
             parser.error("The Wider overlay is restricted to a disposable GitHub runner")

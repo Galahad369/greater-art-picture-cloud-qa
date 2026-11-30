@@ -29,6 +29,7 @@ case "$mode" in
   decoder-companions) fixture_options=(); worker_load=off; route_cases=(conflicting matched) ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-playback) fixture_options=(); worker_load=off ;;
+  review-freshness) fixture_options=(); worker_load=off ;;
   *) echo "Unsupported probe mode." >&2; exit 2 ;;
 esac
 
@@ -41,6 +42,40 @@ if (( free_kib < 6 * 1024 * 1024 )); then
   echo "Less than 6 GiB for SDK, debug build and generated fixtures." >&2
   exit 4
 fi
+
+if [[ $mode == review-freshness ]]; then
+  scratch=$(mktemp -d "$RUNNER_TEMP/ga-picture-review.XXXXXXXX")
+  package='com.local.listentomusic.playback'
+  tests="$android_project/app/src/test/java/com/local/listentomusic/playback"
+  xml="$android_project/app/build/test-results/testDebugUnitTest/TEST-$package.CloudPictureReviewFreshnessTest.xml"
+  controller='greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt'
+  [[ ! -e "$xml" ]]
+  python3 -B "$kit/make_fixtures.py" --prepare-review "$scratch"
+  sha256sum "$tests/PictureReviewApplyOracle.java" "$tests/CloudPictureReviewFreshnessTest.java" >"$scratch/oracle.sha256"
+  sha256sum "$scratch/picture-review-guard.patch"
+  run_review() {
+    (cd "$android_project" && bash ./gradlew :app:testDebugUnitTest --tests "$package.CloudPictureReviewFreshnessTest" --no-daemon)
+  }
+  if run_review; then
+    echo 'Baseline did not reproduce stale Apply' >&2
+    exit 6
+  else
+    status=$?
+    [[ $status == 1 ]]
+  fi
+  python3 -B "$kit/make_fixtures.py" --verify-review-receipt baseline "$xml"
+  git -C "$source_root" apply --check --recount --directory="$(dirname -- "$controller")" "$scratch/picture-review-guard.patch"
+  git -C "$source_root" apply --recount --directory="$(dirname -- "$controller")" "$scratch/picture-review-guard.patch"
+  [[ $(git -C "$source_root" diff --name-only) == "$controller" ]]
+  sha256sum --check "$scratch/oracle.sha256"
+  run_review
+  python3 -B "$kit/make_fixtures.py" --verify-review-receipt candidate "$xml"
+  sha256sum --check "$scratch/oracle.sha256"
+  sha256sum "$source_root/$controller"
+  echo 'REVIEW_FRESHNESS_PASS (disposable unit test only, not an A55 or release gate)'
+  exit 0
+fi
+
 for tool in "$sdkmanager" "$avdmanager" "$adb"; do
   [[ -x "$tool" ]] || { echo "Missing runner SDK tool: $tool" >&2; exit 2; }
 done
