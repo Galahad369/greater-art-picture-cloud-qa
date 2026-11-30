@@ -1956,7 +1956,9 @@ GA_QUICK_STAGE_TYPES_END */
         val arguments = InstrumentationRegistry.getArguments()
         val arm = requireNotNull(arguments.getString("gaCallbackArm"))
         val pair = requireNotNull(arguments.getString("gaCallbackPair")).toInt()
+        val route = requireNotNull(arguments.getString("gaCallbackCodec"))
         require(arm in listOf("poll", "callback") && pair in 1..2)
+        require(route in listOf("local", "platform"))
         val reference = fixture("hd/reference.mp4", 72_000)
         val trace = CloudCallbackTrace()
         val engine = StackPictureAlign(instrumentation.targetContext).apply {
@@ -1992,7 +1994,9 @@ GA_QUICK_STAGE_TYPES_END */
                 return@runBlocking
             }
             val start = SystemClock.elapsedRealtimeNanos()
-            val read = withTimeoutOrNull(45_000L) { engine.readSamples(reference, StackPictureSearch.QUICK) }
+            val read = withTimeoutOrNull(45_000L) {
+                engine.readSamples(reference, StackPictureSearch.QUICK, allowLocalAvc = route == "local")
+            }
             val elapsed = SystemClock.elapsedRealtimeNanos() - start
             val scanEnd = playback.snapshot()
             val samples = (read as? StackPictureReadResult.Ready)?.samples
@@ -2004,7 +2008,7 @@ GA_QUICK_STAGE_TYPES_END */
             val windowBounds = samples?.windows?.joinToString(",") { "${it.startUs}:${it.endUs}" } ?: "-"
             val evidence = samples?.let { fingerprint(it, includeCodecs = false) } ?: "-"
             val anchors = samples?.let { prepareStackPictureReference(it.frames)?.anchors?.size } ?: 0
-            Log.i("GA-QuickCallback", "CALLBACK_TRIAL pair=$pair arm=$arm pid=$pid status=$status " +
+            Log.i("GA-QuickCallback", "CALLBACK_TRIAL pair=$pair arm=$arm pid=$pid route=$route status=$status " +
                 "elapsedNs=$elapsed source=1920x1080 windows=$windowBounds " +
                 "codec=${samples?.decoderNames?.joinToString(",") ?: "-"} fallbacks=${samples?.fallbackWindows?.size ?: -1} " +
                 "retained=${samples?.frames?.size ?: 0} anchors=$anchors evidence=$evidence ${trace.receipt()} " +
@@ -2027,6 +2031,7 @@ internal class CloudCallbackTrace {
     var decoded = 0
     var eos = 0
     var windows = 0
+    var polls = 0
     var emptyPolls = 0
     var inputEvents = 0
     var outputEvents = 0
@@ -2049,7 +2054,7 @@ internal class CloudCallbackTrace {
         val inputHash = packetTimes.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         val rawHash = pictures.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         return "packets=$packets decoded=$decoded inWindow=$inWindow eos=$eos windowAttempts=$windows " +
-            "emptyPolls=$emptyPolls inputEvents=$inputEvents outputEvents=$outputEvents " +
+            "pollCalls=$polls emptyPolls=$emptyPolls inputEvents=$inputEvents outputEvents=$outputEvents " +
             "packetHash=$inputHash rawHash=$rawHash"
     }
 }

@@ -21,6 +21,7 @@ component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
 route_cases=()
+callback_route=off
 case "$mode" in
   smoke) fixture_options=(); worker_load=off ;;
   workers) fixture_options=(--workers); worker_load=idle ;;
@@ -31,7 +32,8 @@ case "$mode" in
   decoder-platform-workers) fixture_options=(); worker_load=off ;;
   decoder-image-surface) fixture_options=(); worker_load=off ;;
   quick-stage-profile) fixture_options=(); worker_load=off ;;
-  decoder-callbacks) fixture_options=(); worker_load=off ;;
+  decoder-callbacks) fixture_options=(); worker_load=off; callback_route=local ;;
+  decoder-platform-callbacks) fixture_options=(); worker_load=off; callback_route=platform ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -134,9 +136,9 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $mode == decoder-callbacks || $mode == wider-reuse || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $callback_route != off || $mode == wider-reuse || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then
   hd_options=(--hd)
-  if [[ $mode == decoder-reference || $mode == decoder-callbacks || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
+  if [[ $mode == decoder-reference || $callback_route != off || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
   if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
   if [[ $mode == wider-partial ]]; then hd_options+=(--extend-wider-playback); fi
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
@@ -159,13 +161,13 @@ else
   # The extra tests depend on observation hooks installed only in Wider mode.
   sed '/^\/\/ GA_CLOUD_WIDER_ONLY/,$d' "$kit/CloudPictureProbeTest.kt" >"$test_source"
 fi
-if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $mode == decoder-callbacks ]]; then
+if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $callback_route != off ]]; then
   decoder_source='greater-art/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt'
   stage=--prepare-complete-quick
   if [[ $mode == decoder-platform-workers ]]; then stage=--prepare-platform-workers; fi
   if [[ $mode == decoder-image-surface ]]; then stage=--prepare-image-surface; fi
   if [[ $mode == quick-stage-profile ]]; then stage=--prepare-quick-profile; fi
-  if [[ $mode == decoder-callbacks ]]; then stage=--prepare-quick-callbacks; fi
+  if [[ $callback_route != off ]]; then stage=--prepare-quick-callbacks; fi
   python3 -B "$kit/make_fixtures.py" "$stage" "$source_root/$decoder_source"
   [[ $(git -C "$source_root" diff --name-only) == "$decoder_source" ]]
   sha256sum "$test_source" "$source_root/$decoder_source"
@@ -268,19 +270,20 @@ if [[ $mode == quick-stage-profile ]]; then
   exit 0
 fi
 
-if [[ $mode == decoder-callbacks ]]; then
+if [[ $callback_route != off ]]; then
   for pair in 1 2; do
     if [[ $pair == 1 ]]; then order=(poll callback); else order=(callback poll); fi
     for arm in "${order[@]}"; do
       "$adb" -s "$serial" shell am force-stop com.local.listentomusic
       if ! run_test "callback-$pair-$arm" 'OK (1 test)' -e class "$probe#callbackDecoderProbe" \
-        -e gaCallbackPair "$pair" -e gaCallbackArm "$arm"; then
+        -e gaCallbackPair "$pair" -e gaCallbackArm "$arm" -e gaCallbackCodec "$callback_route"; then
         "$adb" -s "$serial" logcat -d -s 'GA-QuickCallback:I' 'GA-StackPictureDecode:I' 'GA-CloudCleanup:I' 'AndroidRuntime:E'
         exit 6
       fi
     done
     "$adb" -s "$serial" logcat -d -v raw -s 'GA-QuickCallback:I' | tr -d '\r' | tee "$scratch/quick-callbacks.log"
-    python3 -B "$kit/make_fixtures.py" --compare-quick-callbacks "$pair" "$scratch/quick-callbacks.log" | tee "$scratch/callback-screen.log"
+    python3 -B "$kit/make_fixtures.py" --compare-quick-callbacks "$pair" --callback-codec "$callback_route" \
+      "$scratch/quick-callbacks.log" | tee "$scratch/callback-screen.log"
     if ! grep -Fxq "QUICK_CALLBACK_SCREEN pairs=$pair advance=true" "$scratch/callback-screen.log"; then break; fi
   done
   exit 0

@@ -17,6 +17,7 @@ on:
           - decoder-image-surface
           - quick-stage-profile
           - decoder-callbacks
+          - decoder-platform-callbacks
           - wider-reuse
           - wider-partial
           - wider-user-flow

@@ -1073,12 +1073,14 @@ import java.security.MessageDigest
         }
         sampler.finish()""", """        fun pollInput(waitUs: Long): Boolean {
             analysisContext.ensureActive()
+            if (trace != null) trace.polls++
             val index = decoder.dequeueInputBuffer(waitUs)
             if (trace != null && index < 0) trace.emptyPolls++
             return index >= 0 && feedInput(index)
         }
         fun pollOutput(waitUs: Long): Boolean {
             analysisContext.ensureActive()
+            if (trace != null) trace.polls++
             val index = decoder.dequeueOutputBuffer(info, waitUs)
             if (trace != null && index == MediaCodec.INFO_TRY_AGAIN_LATER) trace.emptyPolls++
             return if (index < 0) index != MediaCodec.INFO_TRY_AGAIN_LATER else drainOutput(index, info)
@@ -1381,18 +1383,24 @@ def compare_image_surface(log, case, pairs):
               f"readerMs={pair_rows['reader']['analysisMs']} steadyPlayback={playback}")
 
 
-def compare_quick_callbacks(log, pairs):
+def compare_quick_callbacks(log, pairs, route="local"):
     lines = log.read_text(encoding="utf-8").splitlines()
     rows = [dict(item.split("=", 1) for item in line.split()[1:])
             for line in lines if line.startswith("CALLBACK_TRIAL ")]
     expected_order = [("1", "poll"), ("1", "callback"), ("2", "callback"), ("2", "poll")][:pairs * 2]
     if ([(row["pair"], row["arm"]) for row in rows] != expected_order or
-            len({row["pid"] for row in rows}) != len(rows)):
+            len({row["pid"] for row in rows}) != len(rows) or
+            any(row.get("route", "local") != route for row in rows)):
         if any(line.startswith("CALLBACK_PRECHECK_BLOCKED ") for line in lines):
             raise ValueError("Native playback did not reach the fixed pre-scan load; no timing comparison")
         raise ValueError("Missing callback observations in separate, counterbalanced processes")
 
+    expected_codec = {"local": "c2.android.avc.decoder", "platform": "c2.goldfish.h264.decoder"}[route]
     for row in rows:
+        # Older local logs counted only empty polls. On the platform codec a
+        # synchronous dequeue may succeed each time, so count every poll now.
+        polls = int(row["pollCalls"] if route == "platform" else row.get("pollCalls", row["emptyPolls"]))
+        empty = int(row["emptyPolls"])
         print(f"QUICK_CALLBACK_OBSERVED pair={row['pair']} arm={row['arm']} status={row['status']} "
               f"elapsedNs={row['elapsedNs']} packets={row['packets']} decoded={row['decoded']} "
               f"inWindow={row['inWindow']} eos={row['eos']} emptyPolls={row['emptyPolls']} "
@@ -1401,7 +1409,7 @@ def compare_quick_callbacks(log, pairs):
         print_playback([row], f"callback-{row['pair']}-{row['arm']}")
         elapsed = int(row["elapsedNs"])
         if (row["status"] != "ready" or not 0 < elapsed <= 45_000_000_000 or
-                row["source"] != "1920x1080" or row["codec"] != "c2.android.avc.decoder" or
+                row["source"] != "1920x1080" or row["codec"] != expected_codec or not 0 <= empty <= polls or
                 row["windows"] != "8000000:16000000,32000000:40000000,56000000:64000000" or
                 row["fallbacks"] != "0" or row["eos"] != "3" or row["windowAttempts"] != "3" or
                 row["packets"] != "594" or row["decoded"] != "594" or
@@ -1410,9 +1418,9 @@ def compare_quick_callbacks(log, pairs):
                 not all(re.fullmatch(r"[a-f0-9]{64}", row[k]) for k in ("packetHash", "rawHash", "evidence"))):
             raise ValueError("Probe did not complete all three reference windows with the same decoder and active load")
         if row["arm"] == "callback":
-            if row["emptyPolls"] != "0" or int(row["inputEvents"]) != 597 or not 594 <= int(row["outputEvents"]) <= 597:
+            if polls != 0 or int(row["inputEvents"]) != 597 or not 594 <= int(row["outputEvents"]) <= 597:
                 raise ValueError("Callback arm did not receive all buffer events without polling")
-        elif int(row["emptyPolls"]) <= 0 or row["inputEvents"] != "0" or row["outputEvents"] != "0":
+        elif polls <= 0 or row["inputEvents"] != "0" or row["outputEvents"] != "0":
             raise ValueError("Polling arm did not use the original synchronous delivery")
     if any(any(row[k] != rows[0][k] for k in ("packetHash", "rawHash", "evidence", "anchors")) for row in rows[1:]):
         raise ValueError("Callback decoder changed the packet sequence, raw pictures or matcher inputs")
@@ -1492,6 +1500,7 @@ def main():
     parser.add_argument("--verify-quick-profile", action="store_true", help="Validate stage and partial-window receipts")
     parser.add_argument("--prepare-quick-callbacks", action="store_true", help="Stage exact-reference buffer delivery test")
     parser.add_argument("--compare-quick-callbacks", type=int, choices=[1, 2], help="Compare same-frame callback delivery")
+    parser.add_argument("--callback-codec", choices=["local", "platform"], default="local", help="Require the selected Android decoder route")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
     parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
@@ -1517,7 +1526,7 @@ def main():
         prepare_complete_quick(args.directory, callbacks=True)
         return
     if args.compare_quick_callbacks:
-        compare_quick_callbacks(args.directory, args.compare_quick_callbacks)
+        compare_quick_callbacks(args.directory, args.compare_quick_callbacks, args.callback_codec)
         return
     if args.prepare_platform_workers:
         prepare_complete_quick(args.directory, platform_workers=True)
