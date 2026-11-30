@@ -490,7 +490,106 @@ def complete_quick_source(source):
     return source
 
 
-def prepare_complete_quick(decoder):
+def image_surface_source(source):
+    """Use Android's YUV ImageReader as an alternate offscreen output."""
+    source = complete_quick_source(source)
+
+    def replace(before, after):
+        nonlocal source
+        if source.count(before) != 1:
+            raise ValueError("ImageReader overlay does not match the pinned decoder")
+        source = source.replace(before, after, 1)
+
+    replace("import android.media.MediaExtractor\n", "import android.media.MediaExtractor\nimport android.media.ImageReader\n")
+    replace("import android.os.SystemClock\n",
+            "import android.os.Handler\nimport android.os.HandlerThread\nimport android.os.SystemClock\n")
+    replace("import java.nio.ByteBuffer\n",
+            "import java.nio.ByteBuffer\nimport java.util.concurrent.Semaphore\nimport java.util.concurrent.TimeUnit\n")
+    replace("    internal var cloudQuickPreferLocal = true\n",
+            """    internal var cloudQuickPreferLocal = true
+    internal var cloudUseImageReader = false
+    internal val cloudSurfacePts = mutableListOf<Long>()
+""")
+    replace("        var codec: MediaCodec? = null\n",
+            "        var codec: MediaCodec? = null\n        var outputReader: CloudStackImageReader? = null\n")
+    replace("            extractor.selectTrack(track)\n",
+            """            if (cloudUseImageReader) {
+                check(!allowLocalAvc && Build.VERSION.SDK_INT == 36 && Build.HARDWARE == "ranchu")
+                format.setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 0)
+                outputReader = CloudStackImageReader(format.getInteger(MediaFormat.KEY_WIDTH), format.getInteger(MediaFormat.KEY_HEIGHT))
+            }
+            extractor.selectTrack(track)
+""")
+    replace("decoder.configure(format, null, null, 0)", "decoder.configure(format, outputReader?.surface, null, 0)")
+    replace("clipStartUs, rotation, windowFrames, batchBuffers = useLocal)",
+            "clipStartUs, rotation, windowFrames, batchBuffers = useLocal, outputReader = outputReader)")
+    replace("            try { codec?.release() } finally { extractor.release() }\n",
+            "            try { codec?.release() } finally {\n"
+            "                try { outputReader?.close() } finally { extractor.release() }\n"
+            "            }\n")
+    replace("        batchBuffers: Boolean,\n    ): Boolean {",
+            "        batchBuffers: Boolean,\n        outputReader: CloudStackImageReader?,\n    ): Boolean {")
+    replace("            if (index < 0) return index != MediaCodec.INFO_TRY_AGAIN_LATER\n",
+            "            if (index < 0) return index != MediaCodec.INFO_TRY_AGAIN_LATER\n"
+            "            var releasedToReader = false\n")
+    replace("                returnedTimes?.add(time)\n"
+            "                val image = decoder.getOutputImage(index) ?: run { usableOutput = false; return true }\n",
+            """                if (cloudQuickReadObserver != null) cloudSurfacePts += time - clipStartUs
+                returnedTimes?.add(time)
+                val image = (if (outputReader == null) decoder.getOutputImage(index) else {
+                    decoder.releaseOutputBuffer(index, time * 1_000L)
+                    releasedToReader = true
+                    outputReader.take(time) { analysisContext.ensureActive() }
+                }) ?: run { usableOutput = false; return true }
+""")
+    replace("                decoder.releaseOutputBuffer(index, false)\n",
+            "                if (!releasedToReader) decoder.releaseOutputBuffer(index, false)\n")
+    return source + """
+
+/** One frame in flight; the timestamp binds its luma to the actual decoder output. */
+private class CloudStackImageReader(width: Int, height: Int) : AutoCloseable {
+    private val reader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 2)
+    private val ready = Semaphore(0)
+    private val callbacks = HandlerThread("ga-analysis-image-reader").apply { start() }
+    val surface get() = reader.surface
+
+    init {
+        reader.setOnImageAvailableListener({ ready.release() }, Handler(callbacks.looper))
+    }
+
+    fun take(timeUs: Long, checkActive: () -> Unit): android.media.Image {
+        val deadline = SystemClock.elapsedRealtime() + 1_000L
+        while (!ready.tryAcquire(20, TimeUnit.MILLISECONDS)) {
+            checkActive()
+            if (SystemClock.elapsedRealtime() >= deadline) fail("No YUV image for output timestamp")
+        }
+        checkActive()
+        val image = reader.acquireNextImage() ?: fail("ImageReader callback had no YUV image")
+        if (image.timestamp != timeUs * 1_000L) {
+            image.close()
+            fail("ImageReader changed the output timestamp")
+        }
+        return image
+    }
+
+    private fun fail(message: String): Nothing {
+        Log.w("GA-ImageSurface", message)
+        error(message)
+    }
+
+    override fun close() {
+        try {
+            reader.setOnImageAvailableListener(null, null)
+            reader.close()
+        } finally {
+            callbacks.quitSafely()
+        }
+    }
+}
+"""
+
+
+def prepare_complete_quick(decoder, image_reader=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("Complete Quick tests run only in the disposable GitHub runner")
     project = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
@@ -499,15 +598,17 @@ def prepare_complete_quick(decoder):
         raise ValueError("Expected the staged decoder source only")
     test = project / f"app/src/androidTest/java/{package}/CloudPictureProbeTest.kt"
     kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
-    start, end = "/* GA_COMPLETE_QUICK_TEST_BEGIN\n", "\nGA_COMPLETE_QUICK_TEST_END */"
+    label = "IMAGE_SURFACE_TEST" if image_reader else "COMPLETE_QUICK_TEST"
+    start, end = f"/* GA_{label}_BEGIN\n", f"\nGA_{label}_END */"
     if kit.count(start) != 1 or kit.count(end) != 1:
         raise ValueError("Missing or duplicate complete Quick test")
     body = kit.split(start, 1)[1].split(end, 1)[0]
     tests = test.read_text(encoding="utf-8")
     anchor = "    @Test fun quickWorkerProbe"
-    if tests.count(anchor) != 1 or "fun completeQuickRouteProbe" in tests:
+    if tests.count(anchor) != 1 or "fun completeQuickRouteProbe" in tests or "fun imageSurfaceProbe" in tests:
         raise ValueError("Unexpected staged test source")
-    overlaid = complete_quick_source(decoder.read_text(encoding="utf-8"))
+    overlay = image_surface_source if image_reader else complete_quick_source
+    overlaid = overlay(decoder.read_text(encoding="utf-8"))
     decoder.write_text(overlaid, encoding="utf-8")
     test.write_text(tests.replace(anchor, body + anchor, 1), encoding="utf-8")
 
@@ -564,6 +665,39 @@ def compare_complete_quick(log, pairs):
         print(f"QUICK_FULL_REDUCTION_PCT={gain:.2f} target20={'MET' if gain >= 20 else 'NOT_MET'}")
 
 
+def compare_image_surface(log, case):
+    rows = [dict(item.split("=", 1) for item in line.split())
+            for line in log.read_text(encoding="utf-8").splitlines() if line.startswith(f"surfaceCase={case} ")]
+    if ([row["output"] for row in rows] != ["buffer", "reader"]
+            or len({row["pid"] for row in rows}) != 2):
+        raise ValueError("Missing fresh-process buffer and ImageReader observations")
+    qualified = True
+    for row in rows:
+        row["pair"] = case
+        validate_playback(row)
+        offset = row["matchedUs"]
+        matches = offset == "null" if case == "conflicting" else offset != "null" and abs(float(offset) - 500_000) <= 2_000
+        hashes = row["evidence"].split(",")
+        complete = (row["timeout"] == "false" and row["failures"] == "-" and row["progress"] == "0,1"
+                    and row["codec"] == "c2.goldfish.h264.decoder" and row["retained"] == "576,864"
+                    and row["separate"] == "2" and row["fallbacks"] == "0" and row["source"] == "1920x1080"
+                    and int(row["rawOutputs"]) >= int(row["inWindow"]) >= 1_440
+                    and 0 < int(row["readMs"]) <= int(row["analysisMs"]) <= 45_000
+                    and matches and len(hashes) == 2
+                    and all(re.fullmatch(r"[a-f0-9]{64}", digest) for digest in [row["pts"], *hashes]))
+        print(f"IMAGE_SURFACE_TRIAL case={case} output={row['output']} qualified={complete} "
+              f"elapsedMs={row['analysisMs']} offsetUs={offset} progress={row['progress']} failures={row['failures']} "
+              f"inWindow={row['inWindow']} retained={row['retained']} timeout={row['timeout']}")
+        qualified &= complete
+    if not qualified:
+        raise ValueError("The offscreen A/B did not complete both unchanged accuracy cases")
+    if any(rows[0][key] != rows[1][key] for key in ("inWindow", "pts", "evidence", "matchedUs")):
+        raise ValueError("ImageReader changed decoder timestamps, scored evidence, or the offset")
+    for row in rows:
+        print_playback([row], "image-surface-" + row["output"])
+    print(f"IMAGE_SURFACE_PARITY=PASS case={case} bufferMs={rows[0]['analysisMs']} readerMs={rows[1]['analysisMs']}")
+
+
 def verify_review_receipt(path, phase):
     suite = ET.parse(path).getroot()
     if any(suite.attrib.get(key) != value for key, value in
@@ -608,12 +742,20 @@ def main():
     parser.add_argument("--verify-stack-flow", choices=["baseline", "candidate"], help="Require actual native Stack receipt")
     parser.add_argument("--prepare-complete-quick", action="store_true", help="Add observation hooks in disposable Quick decoder")
     parser.add_argument("--compare-complete-quick", type=int, choices=[1, 5], help="Qualify whole-scan evidence")
+    parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
+    parser.add_argument("--compare-image-surface", choices=["matched", "conflicting"], help="Compare equal-frame ImageReader evidence")
     args = parser.parse_args()
     if args.prepare_complete_quick:
         prepare_complete_quick(args.directory)
         return
     if args.compare_complete_quick:
         compare_complete_quick(args.directory, args.compare_complete_quick)
+        return
+    if args.prepare_image_surface:
+        prepare_complete_quick(args.directory, image_reader=True)
+        return
+    if args.compare_image_surface:
+        compare_image_surface(args.directory, args.compare_image_surface)
         return
     if args.prepare_stack_flow:
         prepare_stack_flow(args.directory)

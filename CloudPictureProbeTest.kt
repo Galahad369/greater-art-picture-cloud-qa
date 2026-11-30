@@ -1315,3 +1315,64 @@ GA_STACK_FLOW_PATCH_END */
     }
 
 GA_COMPLETE_QUICK_TEST_END */
+
+/* GA_IMAGE_SURFACE_TEST_BEGIN
+    @Test fun imageSurfaceProbe(): Unit = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val case = requireNotNull(args.getString("gaSurfaceCase"))
+        val output = requireNotNull(args.getString("gaAnalysisOutput"))
+        require(output == "buffer" || output == "reader")
+        val reference = fixture("hd/reference.mp4", 72_000)
+        val companion = when (case) {
+            "matched" -> fixture("hd/shift-500ms.mp4", 72_500)
+            "conflicting" -> fixture("hd/edited-offsets.mp4", 72_000)
+            else -> error("Unknown ImageReader test")
+        }
+        val engine = StackPictureAlign(instrumentation.targetContext)
+        val reads = mutableListOf<StackPictureSamples>()
+        val progress = mutableListOf<Int>()
+        engine.cloudQuickPreferLocal = false
+        engine.cloudUseImageReader = output == "reader"
+        var completedReadMs = 0L
+        engine.cloudQuickReadObserver = { result, elapsed ->
+            completedReadMs += elapsed
+            if (result is StackPictureReadResult.Ready) reads += result.samples
+        }
+        val playback = PlaybackProbe(fixture("hd/playback.mp4", 72_000))
+        val receipt = try {
+            playback.start()
+            delay(500)
+            val idleStart = playback.snapshot()
+            delay(2_000)
+            val scanStart = playback.snapshot()
+            Log.i("GA-ImageSurface", "begin case=$case output=$output pid=${Process.myPid()}")
+            val start = SystemClock.elapsedRealtime()
+            val result = engine.estimateAll(reference, listOf(companion), StackPictureSearch.QUICK, progress::add)
+            val elapsed = SystemClock.elapsedRealtime() - start
+            val scanEnd = playback.snapshot()
+            val nativeTimes = ByteBuffer.allocate(engine.cloudSurfacePts.size * Long.SIZE_BYTES)
+            engine.cloudSurfacePts.forEach { nativeTimes.putLong(it) }
+            val ptsHash = MessageDigest.getInstance("SHA-256").digest(nativeTimes.array())
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+            val retained = reads.joinToString(",") { it.frames.size.toString() }.ifEmpty { "-" }
+            val hashes = reads.joinToString(",") { fingerprint(it, includeCodecs = false) }.ifEmpty { "-" }
+            val codec = reads.flatMap { it.decoderNames }.distinct().sorted().joinToString(",").ifEmpty { "-" }
+            val separate = reads.count { clip ->
+                clip.windows.size == 3 && clip.windows.zipWithNext().all { (a, b) -> a.endUs < b.startUs }
+            }
+            val offset = result.matches[companion.path]?.takeIf { it.confident }?.offsetUs
+            val failures = result.failures.values.joinToString(",").ifEmpty { "-" }
+            "surfaceCase=$case output=$output pid=${Process.myPid()} analysisMs=$elapsed readMs=$completedReadMs " +
+                "progress=${progress.joinToString(",").ifEmpty { "-" }} timeout=${result.quickTimedOut} " +
+                "failures=$failures matchedUs=$offset separate=$separate retained=$retained " +
+                "rawOutputs=${engine.cloudQuickRawOutputs} inWindow=${engine.cloudSurfacePts.size} " +
+                "pts=$ptsHash codec=$codec fallbacks=${reads.sumOf { it.fallbackWindows.size }} evidence=$hashes " +
+                "source=1920x1080 " + scanStart.reportSince(idleStart, "idle") + " " +
+                scanEnd.reportSince(scanStart, "scan")
+        } finally {
+            playback.close()
+        }
+        Log.i("GA-ImageSurface", receipt)
+    }
+
+GA_IMAGE_SURFACE_TEST_END */
