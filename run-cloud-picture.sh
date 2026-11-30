@@ -22,6 +22,7 @@ probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
 route_cases=()
 callback_route=off
+direct_android=off
 case "$mode" in
   smoke) fixture_options=(); worker_load=off ;;
   workers) fixture_options=(--workers); worker_load=idle ;;
@@ -35,7 +36,8 @@ case "$mode" in
   decoder-callbacks) fixture_options=(); worker_load=off; callback_route=local ;;
   decoder-platform-callbacks) fixture_options=(); worker_load=off; callback_route=platform ;;
   direct-avc-host) fixture_options=(); worker_load=off ;;
-  direct-avc-android) fixture_options=(); worker_load=off ;;
+  direct-avc-android) fixture_options=(); worker_load=off; direct_android=default ;;
+  direct-avc-android-low-cpu) fixture_options=(); worker_load=off; direct_android=low-cpu ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -150,7 +152,7 @@ fi
 if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
   packages+=(ffmpeg)
 fi
-if [[ $mode == direct-avc-android ]] && ! command -v nasm >/dev/null; then
+if [[ $direct_android != off ]] && ! command -v nasm >/dev/null; then
   packages+=(nasm)
 fi
 if (( ${#packages[@]} > 0 )); then
@@ -175,7 +177,7 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $callback_route != off || $mode == direct-avc-android || $mode == wider-reuse || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $callback_route != off || $direct_android != off || $mode == wider-reuse || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then
   hd_options=(--hd)
   if [[ $mode == decoder-reference || $callback_route != off || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
   if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
@@ -200,7 +202,7 @@ else
   # The extra tests depend on observation hooks installed only in Wider mode.
   sed '/^\/\/ GA_CLOUD_WIDER_ONLY/,$d' "$kit/CloudPictureProbeTest.kt" >"$test_source"
 fi
-if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $callback_route != off || $mode == direct-avc-android ]]; then
+if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $callback_route != off || $direct_android != off ]]; then
   decoder_source='greater-art/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt'
   stage=--prepare-complete-quick
   if [[ $mode == decoder-platform-workers ]]; then stage=--prepare-platform-workers; fi
@@ -211,7 +213,7 @@ if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $m
   [[ $(git -C "$source_root" diff --name-only) == "$decoder_source" ]]
   sha256sum "$test_source" "$source_root/$decoder_source"
 fi
-if [[ $mode == direct-avc-android ]]; then
+if [[ $direct_android != off ]]; then
   # Official FFmpeg n8.0.3, locked to the commit, and the Android NDK.
   # The helper is installed only under /data/local/tmp on this runner's AVD.
   ffmpeg_commit=8ae0b34901ba60a802f183ee75a250a9fc3e09a5
@@ -237,7 +239,14 @@ if [[ $mode == direct-avc-android ]]; then
     make -s -j"$(nproc)"
     make -s install
   )
-  "$android_cc" -O3 -Wall -Wextra -Werror -I"$scratch/native/include" "$scratch/direct_avc.c" \
+  avc_flags=()
+  avc_verify=()
+  if [[ $direct_android == low-cpu ]]; then
+    avc_flags=(-DGA_DIRECT_AVC_LOW_CPU)
+    avc_verify=(--direct-avc-low-cpu)
+  fi
+  printf 'DIRECT_AVC_PROFILE=%s\n' "$direct_android"
+  "$android_cc" -O3 -Wall -Wextra -Werror "${avc_flags[@]}" -I"$scratch/native/include" "$scratch/direct_avc.c" \
     -L"$scratch/native/lib" -lavformat -lavcodec -lavutil -lm -ldl -o "$scratch/direct-avc"
   sha256sum "$scratch/direct_avc.c" "$scratch/direct-avc" \
     "$(dirname -- "$test_source")/CloudDirectAvcAndroidTest.kt" "$test_assets/hd/edited-offsets.mp4"
@@ -326,7 +335,7 @@ run_test smoke 'OK (2 tests)' -e class \
 "$adb" -s "$serial" logcat -d -s 'GA-CloudPicture:I' 'GA-StackPictureDecode:I'
 echo "SYNTHETIC_CLOUD_SMOKE_PASS (not the owned A55 and not an optimized APK verification)"
 
-if [[ $mode == direct-avc-android ]]; then
+if [[ $direct_android != off ]]; then
   guest=/data/local/tmp/ga-direct-avc
   direct_probe=com.local.listentomusic.playback.CloudDirectAvcAndroidTest
   "$adb" -s "$serial" shell "command -v timeout && mkdir '$guest' && mkdir '$guest/hd' '$guest/small'"
@@ -354,7 +363,8 @@ if [[ $mode == direct-avc-android ]]; then
     exit 6
   fi
   direct_logs
-  python3 -B "$kit/make_fixtures.py" --verify-direct-avc-android candidate "$scratch/direct-avc-android.log" | tee "$scratch/direct-screen.log"
+  python3 -B "$kit/make_fixtures.py" --verify-direct-avc-android candidate "${avc_verify[@]}" \
+    "$scratch/direct-avc-android.log" | tee "$scratch/direct-screen.log"
   # Do not spend baseline or repeat trials on an arm that failed the playback screen.
   if ! grep -Eq '^DIRECT_AVC_ANDROID_SCREEN .* playable=true$' "$scratch/direct-screen.log"; then exit 0; fi
   "$adb" -s "$serial" shell am force-stop com.local.listentomusic
@@ -364,7 +374,7 @@ if [[ $mode == direct-avc-android ]]; then
     exit 6
   fi
   direct_logs
-  python3 -B "$kit/make_fixtures.py" --verify-direct-avc-android pair "$scratch/direct-avc-android.log"
+  python3 -B "$kit/make_fixtures.py" --verify-direct-avc-android pair "${avc_verify[@]}" "$scratch/direct-avc-android.log"
   exit 0
 fi
 

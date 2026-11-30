@@ -1455,6 +1455,9 @@ DIRECT_AVC_SOURCE = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#ifdef GA_DIRECT_AVC_LOW_CPU
+#include <sys/resource.h>
+#endif
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/intreadwrite.h>
@@ -1524,6 +1527,15 @@ int main(int argc, char **argv) {
     int status = 1;
     av_log_set_level(AV_LOG_ERROR);
     if (argc < 6 || argc > 12 || (argc - 4) % 2 != 0) return 2;
+    int decode_threads = 2;
+#ifdef GA_DIRECT_AVC_LOW_CPU
+    // Yield CPU to playback, without dropping or resizing analysis frames.
+    if (setpriority(PRIO_PROCESS, 0, 5) != 0 || getpriority(PRIO_PROCESS, 0) != 5) {
+        fputs("could not set the analysis priority\n", stderr);
+        return 2;
+    }
+    decode_threads = 1;
+#endif
     int width = atoi(argv[2]), height = atoi(argv[3]);
     if (!((width == 1920 && height == 1080) || (width == 320 && height == 192))) return 2;
     const AVInputFormat *mov = av_find_input_format("mov");
@@ -1541,10 +1553,10 @@ int main(int argc, char **argv) {
     packet = av_packet_alloc();
     if (!codec || !frame || !packet || avcodec_parameters_to_context(codec, params) < 0) goto cleanup;
     codec->pkt_timebase = stream->time_base;
-    codec->thread_count = 2;
+    codec->thread_count = decode_threads;
     codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     codec->err_recognition = AV_EF_EXPLODE;
-    if (avcodec_open2(codec, h264, NULL) < 0) goto cleanup;
+    if (avcodec_open2(codec, h264, NULL) < 0 || codec->thread_count != decode_threads) goto cleanup;
     for (int arg = 4; arg < argc; arg += 2) {
         int64_t start = strtoll(argv[arg], NULL, 10), end = strtoll(argv[arg + 1], NULL, 10);
         if (start < 0 || end <= start || end > 210000000) goto cleanup;
@@ -1684,9 +1696,18 @@ def direct_avc_receipt(output):
     return row
 
 
-def verify_direct_avc_android(log, baseline=False):
+def verify_direct_avc_android(log, baseline=False, low_cpu=False):
     output = log.read_text(encoding="utf-8")
     row = direct_avc_receipt(output)
+    if low_cpu and row["evidence"].split(",") != [
+        "56bea6122f9edaf50972a9a13a3a294c3aa4537c34b10c5e5764d8db07e9fd5f",
+        "17edfc5687ec9dc61e3ca462d725596d4cf48a50df79dd08dfcd3fd80a7f0021",
+        "171cdb3bfdf547adb9241618724b004340ca01cefbee4150cd94217baa7dbdaa",
+        "04633b0a9c7980de64ca3dca435063e7efe07e573586861a052aca0028d4dc49",
+        "6dd6701d478d9f8910334fb177df8a8dbf73206260142cdfe32cd38d3607cb8c",
+        "c7105239d83afad7225bc2d664f4e16e4bd413fc920e38d518f8a4e7da7c77bc",
+    ]:
+        raise ValueError("Low CPU Quick did not keep the same evidence on all six clips")
     def records(tag):
         return [dict(token.split("=", 1) for token in line[len(tag):].split())
                 for line in output.splitlines() if line.startswith(tag)]
@@ -1780,6 +1801,7 @@ def main():
     parser.add_argument("--verify-direct-avc", action="store_true", help="Verify the hosted native decode and matcher receipts")
     parser.add_argument("--prepare-direct-avc-android", action="store_true", help="Stage the synthetic hosted Android decoder probe")
     parser.add_argument("--verify-direct-avc-android", choices=["candidate", "pair"], help="Check Android Quick and native playback receipts")
+    parser.add_argument("--direct-avc-low-cpu", action="store_true", help="Require all six P37 evidence hashes")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
     parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
@@ -1817,7 +1839,8 @@ def main():
         prepare_direct_avc(args.directory, android=True)
         return
     if args.verify_direct_avc_android:
-        verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair")
+        verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair",
+                                  low_cpu=args.direct_avc_low_cpu)
         return
     if args.prepare_platform_workers:
         prepare_complete_quick(args.directory, platform_workers=True)
