@@ -15,6 +15,7 @@ on:
           - decoder-complete-quick
           - decoder-platform-workers
           - decoder-image-surface
+          - quick-stage-profile
           - wider-reuse
           - wider-partial
           - wider-user-flow

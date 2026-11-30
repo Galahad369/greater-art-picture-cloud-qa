@@ -30,6 +30,7 @@ case "$mode" in
   decoder-complete-quick) fixture_options=(); worker_load=off ;;
   decoder-platform-workers) fixture_options=(); worker_load=off ;;
   decoder-image-surface) fixture_options=(); worker_load=off ;;
+  quick-stage-profile) fixture_options=(); worker_load=off ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -132,7 +133,7 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == wider-reuse || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $mode == wider-reuse || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then
   hd_options=(--hd)
   if [[ $mode == decoder-reference || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
   if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
@@ -157,11 +158,12 @@ else
   # The extra tests depend on observation hooks installed only in Wider mode.
   sed '/^\/\/ GA_CLOUD_WIDER_ONLY/,$d' "$kit/CloudPictureProbeTest.kt" >"$test_source"
 fi
-if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface ]]; then
+if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile ]]; then
   decoder_source='greater-art/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt'
   stage=--prepare-complete-quick
   if [[ $mode == decoder-platform-workers ]]; then stage=--prepare-platform-workers; fi
   if [[ $mode == decoder-image-surface ]]; then stage=--prepare-image-surface; fi
+  if [[ $mode == quick-stage-profile ]]; then stage=--prepare-quick-profile; fi
   python3 -B "$kit/make_fixtures.py" "$stage" "$source_root/$decoder_source"
   [[ $(git -C "$source_root" diff --name-only) == "$decoder_source" ]]
   sha256sum "$test_source" "$source_root/$decoder_source"
@@ -249,6 +251,20 @@ run_test smoke 'OK (2 tests)' -e class \
   "$probe#quickFindsKnownOffsetAndRejectsUnrelated,$probe#widerFindsKnownOffsetOutsideQuick"
 "$adb" -s "$serial" logcat -d -s 'GA-CloudPicture:I' 'GA-StackPictureDecode:I'
 echo "SYNTHETIC_CLOUD_SMOKE_PASS (not the owned A55 and not an optimized APK verification)"
+
+if [[ $mode == quick-stage-profile ]]; then
+  for profile in control hd; do
+    "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+    if ! run_test "quick-stage-$profile" 'OK (1 test)' -e class "$probe#stagesOfUnchangedQuick" \
+      -e gaQuickProfile "$profile"; then
+      "$adb" -s "$serial" logcat -d -s 'GA-QuickStages:I' 'GA-StackPictureDecode:I' 'GA-CloudCleanup:I' 'AndroidRuntime:E'
+      exit 6
+    fi
+  done
+  "$adb" -s "$serial" logcat -d -v raw -s 'GA-QuickStages:I' | tr -d '\r' | tee "$scratch/quick-stage-profile.log"
+  python3 -B "$kit/make_fixtures.py" --verify-quick-profile "$scratch/quick-stage-profile.log"
+  exit 0
+fi
 
 if [[ $mode == decoder-image-surface ]]; then
   for surface_case in matched conflicting; do

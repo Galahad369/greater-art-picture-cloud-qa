@@ -87,7 +87,7 @@ def validate_playback(row):
         if (any(int(row[phase + key]) <= 0 for key in ("Ms", "Position", "Rendered", "Ui"))
                 or any(int(row[phase + key]) < 0 for key in ("Dropped", "Missed", "Missing", "Buffer", "Gaps"))
                 or int(row[phase + "Missed"]) > int(row[phase + "Ui"])):
-            raise ValueError(f"No measurable playback: pair {row['pair']} {phase}")
+            raise ValueError(f"No measurable playback: {row.get('pair', row.get('mode', '?'))} {phase}")
 
 
 def print_playback(arm, label):
@@ -653,6 +653,157 @@ def complete_quick_source(source):
     return source
 
 
+def quick_stage_source(source, types):
+    """Observe nonoverlapping portions of the unchanged serial Quick estimator."""
+    def replace(before, after, count=1):
+        nonlocal source
+        if source.count(before) != count:
+            raise ValueError(f"Quick timing overlay cannot bind {before.splitlines()[0]}")
+        source = source.replace(before, after)
+
+    replace("    data class Result(val matches:",
+            "    internal var cloudQuickStages: CloudQuickStages? = null\n\n    data class Result(val matches:")
+    replace("val anchors = prepareStackPictureReference(reference.frames) { analysisContext.ensureActive() }",
+            """val timing = cloudQuickStages?.current()
+            val anchors = timing.measure(CloudQuickStage.SCORE) {
+                timing?.scored = reference.frames.size
+                prepareStackPictureReference(reference.frames) { analysisContext.ensureActive() }
+                    .also { if (timing != null) timing.scoreDone = true }
+            }""")
+    replace("""is StackPictureReadResult.Ready -> estimateStackPictureOffset(anchors, read.samples.frames, search) {
+                        analysisContext.ensureActive()
+                    }?.let""",
+            """is StackPictureReadResult.Ready -> run {
+                        val attempt = cloudQuickStages?.current()
+                        attempt.measure(CloudQuickStage.SCORE) {
+                            attempt?.scored = read.samples.frames.size
+                            estimateStackPictureOffset(anchors, read.samples.frames, search) { analysisContext.ensureActive() }
+                                .also { if (attempt != null) attempt.scoreDone = true }
+                        }
+                    }?.let""")
+    replace("""        val (read, timeout) = boundedStackPictureRead<StackPictureReadResult> { acquired ->
+            withContext(Dispatchers.IO) {
+                OfflineAnalysisBudget.mutex.withLock {
+                    acquired()""",
+            """        val timing = cloudQuickStages?.begin()
+        try {
+        val (read, timeout) = boundedStackPictureRead<StackPictureReadResult> { acquired ->
+            val dispatched = if (timing != null) SystemClock.elapsedRealtimeNanos() else 0L
+            withContext(Dispatchers.IO) {
+                timing?.elapsed(CloudQuickStage.IO_DISPATCH, dispatched)
+                val waiting = if (timing != null) SystemClock.elapsedRealtimeNanos() else 0L
+                OfflineAnalysisBudget.mutex.withLock {
+                    timing?.elapsed(CloudQuickStage.MUTEX, waiting)
+                    acquired()""")
+    replace("""        return result
+    }
+
+    private suspend fun decode(""",
+            """        timing?.capture(result)
+        return result
+        } finally {
+            timing?.finish()
+        }
+    }
+
+    private suspend fun decode(""")
+    # Keep the pinned read body intact inside the cancellation-safe timer.
+    read_start = source.index("        val (read, timeout) = boundedStackPictureRead")
+    read_end = source.index("        } finally {\n            timing?.finish()", read_start)
+    source = source[:read_start] + "".join("    " + line if line.strip() else line
+                                             for line in source[read_start:read_end].splitlines(keepends=True)) + source[read_end:]
+    replace("val extractor = MediaExtractor()", "val timing = cloudQuickStages?.current()\n        val extractor = MediaExtractor()")
+    replace("try { extractor.openMedia(context, file.sourcePath) }",
+            "try { timing.measure(CloudQuickStage.SOURCE_OPEN) { extractor.openMedia(context, file.sourcePath) } }")
+    replace("MediaCodec.createByCodecName(it.name)",
+            "timing.measure(CloudQuickStage.CODEC_CREATE) { MediaCodec.createByCodecName(it.name) }")
+    replace("MediaCodec.createDecoderByType(mime)",
+            "timing.measure(CloudQuickStage.CODEC_CREATE) { MediaCodec.createDecoderByType(mime) }", count=2)
+    replace("""                decoder.configure(format, null, null, 0)
+                decoder.start()
+                decoderNames += decoder.name""",
+            """                timing.measure(CloudQuickStage.CODEC_START) {
+                    decoder.configure(format, null, null, 0)
+                    decoder.start()
+                }
+                if (timing != null) {
+                    val route = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) "unknown"
+                        else if (decoder.codecInfo.isSoftwareOnly) "software" else "platform"
+                    timing.codecs.add("${decoder.name}:$route")
+                }
+                decoderNames += decoder.name""")
+    replace("if (attempts > 0 && !fresh) decoder.flush()",
+            "if (attempts > 0 && !fresh) timing.measure(CloudQuickStage.FLUSH) { decoder.flush() }")
+    replace("if (start > 0 || attempts > 0) extractor.seekTo(start, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)",
+            """if (start > 0 || attempts > 0) timing.measure(CloudQuickStage.SEEK) {
+                        extractor.seekTo(start, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    }""")
+    replace("if (useLocal) syncProbe = seekToLocalAvcIdr(extractor, requireNotNull(syncProbe))",
+            """if (useLocal) syncProbe = timing.measure(CloudQuickStage.IDR) {
+                        seekToLocalAvcIdr(extractor, requireNotNull(syncProbe))
+                    }""")
+    replace("                    attempts++\n", "                    attempts++\n                    if (timing != null) timing.windowAttempts++\n")
+    replace("                windowFrames\n", "                if (timing != null) timing.windowsDone++\n                windowFrames\n")
+    replace("                    failed?.release()", "                    timing.measure(CloudQuickStage.CODEC_RELEASE) { failed?.release() }")
+    replace("                        decoder.release()", "                        timing.measure(CloudQuickStage.CODEC_RELEASE) { decoder.release() }")
+    replace("try { codec?.release() } finally { extractor.release() }",
+            "try { timing.measure(CloudQuickStage.CODEC_RELEASE) { codec?.release() } } finally { extractor.release() }")
+    replace("var inputDone = false", "val timing = cloudQuickStages?.current()\n        var inputDone = false")
+    replace("stackPictureFrame(time, pixels)?.let(frames::add)",
+            """stackPictureFrame(time, pixels)?.let { frame ->
+                frames.add(frame)
+                if (timing != null) timing.samplesObserved++
+            }""")
+    for direction, call in (("INPUT", "decoder.dequeueInputBuffer(waitUs)"),
+                            ("OUTPUT", "decoder.dequeueOutputBuffer(info, waitUs)")):
+        replace(f"val index = {call}", f"""val index = timing.dequeue(CloudQuickStage.{direction}_STATUS,
+                CloudQuickStage.{direction}_EMPTY) {{ {call} }}""")
+    replace("else extractor.readSampleData(requireNotNull(decoder.getInputBuffer(index)), 0)",
+            """else {
+                    val input = timing.measure(CloudQuickStage.GET_INPUT) { requireNotNull(decoder.getInputBuffer(index)) }
+                    timing.measure(CloudQuickStage.EXTRACT_READ) { extractor.readSampleData(input, 0) }
+                }""")
+    replace("""            decoder.queueInputBuffer(index, 0, size.coerceAtLeast(0), time.coerceAtLeast(0),
+                if (inputDone) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
+            if (!inputDone) {""",
+            """            timing.measure(CloudQuickStage.QUEUE) {
+                decoder.queueInputBuffer(index, 0, size.coerceAtLeast(0), time.coerceAtLeast(0),
+                    if (inputDone) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
+            }
+            if (!inputDone) {
+                if (timing != null) timing.packets++""")
+    replace("\n                extractor.advance()", "\n                timing.measure(CloudQuickStage.EXTRACT_ADVANCE) { extractor.advance() }")
+    replace("""                if (info.size == 0 || time !in start until end) return true
+                returnedTimes?.add(time)
+                val image = decoder.getOutputImage(index) ?: run { usableOutput = false; return true }
+                image.use {""",
+            """                if (info.size > 0 && timing != null) timing.decoded++
+                if (info.size == 0 || time !in start until end) return true
+                if (timing != null) timing.inWindow++
+                returnedTimes?.add(time)
+                val image = timing.measure(CloudQuickStage.GET_IMAGE) { decoder.getOutputImage(index) }
+                    ?: run { usableOutput = false; return true }
+                timing.measure(CloudQuickStage.FRAME_SAMPLE) {
+                image.use {""")
+    replace("""                    sampler.offer(time - clipStartUs, luma)
+                }
+            } finally {
+                decoder.releaseOutputBuffer(index, false)""",
+            """                    sampler.offer(time - clipStartUs, luma)
+                }
+                }
+            } finally {
+                timing.measure(CloudQuickStage.RELEASE_OUTPUT) { decoder.releaseOutputBuffer(index, false) }""")
+    sample_start = source.index("                image.use {")
+    sample_end = source.index("                }\n                }\n            } finally", sample_start)
+    source = source[:sample_start] + "".join("    " + line
+                                               for line in source[sample_start:sample_end].splitlines(keepends=True)) + (
+        "    " + source[sample_end:]
+    )
+    replace("        sampler.finish()", "        timing.measure(CloudQuickStage.FRAME_SAMPLE) { sampler.finish() }")
+    return source + "\n\n" + types
+
+
 def platform_worker_source(source):
     """Compare the same Quick call with one or two native reads in flight."""
     source = complete_quick_source(source)
@@ -841,7 +992,7 @@ private class CloudStackImageReader(width: Int, height: Int) : AutoCloseable {
 """
 
 
-def prepare_complete_quick(decoder, image_reader=False, platform_workers=False):
+def prepare_complete_quick(decoder, image_reader=False, platform_workers=False, stage_profile=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("Complete Quick tests run only in the disposable GitHub runner")
     project = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
@@ -850,23 +1001,147 @@ def prepare_complete_quick(decoder, image_reader=False, platform_workers=False):
         raise ValueError("Expected the staged decoder source only")
     test = project / f"app/src/androidTest/java/{package}/CloudPictureProbeTest.kt"
     kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
-    label, overlay = ("IMAGE_SURFACE_TEST", image_surface_source) if image_reader else (
-        ("PLATFORM_WORKERS_TEST", platform_worker_source) if platform_workers
-        else ("COMPLETE_QUICK_TEST", complete_quick_source)
-    )
-    start, end = f"/* GA_{label}_BEGIN\n", f"\nGA_{label}_END */"
-    if kit.count(start) != 1 or kit.count(end) != 1:
-        raise ValueError("Missing or duplicate complete Quick test")
-    body = kit.split(start, 1)[1].split(end, 1)[0]
+    def payload(label):
+        start, end = f"/* GA_{label}_BEGIN\n", f"\nGA_{label}_END */"
+        if kit.count(start) != 1 or kit.count(end) != 1:
+            raise ValueError(f"Missing or duplicate {label}")
+        return kit.split(start, 1)[1].split(end, 1)[0]
+
+    if stage_profile:
+        label = "QUICK_STAGE_TEST"
+    elif image_reader:
+        label = "IMAGE_SURFACE_TEST"
+    elif platform_workers:
+        label = "PLATFORM_WORKERS_TEST"
+    else:
+        label = "COMPLETE_QUICK_TEST"
+    body = payload(label)
     tests = test.read_text(encoding="utf-8")
     anchor = "    @Test fun quickWorkerProbe"
     if tests.count(anchor) != 1 or any(name in tests for name in (
-        "fun completeQuickRouteProbe", "fun imageSurfaceProbe", "fun platformQuickWorkersProbe",
+        "fun completeQuickRouteProbe", "fun imageSurfaceProbe", "fun platformQuickWorkersProbe", "fun stagesOfUnchangedQuick",
     )):
         raise ValueError("Unexpected staged test source")
-    overlaid = overlay(decoder.read_text(encoding="utf-8"))
+    source = decoder.read_text(encoding="utf-8")
+    if stage_profile:
+        overlaid = quick_stage_source(source, payload("QUICK_STAGE_TYPES"))
+    else:
+        overlaid = {
+            "IMAGE_SURFACE_TEST": image_surface_source,
+            "PLATFORM_WORKERS_TEST": platform_worker_source,
+            "COMPLETE_QUICK_TEST": complete_quick_source,
+        }[label](source)
     decoder.write_text(overlaid, encoding="utf-8")
-    test.write_text(tests.replace(anchor, body + anchor, 1), encoding="utf-8")
+    test.write_text(tests.replace(anchor, body.rstrip() + "\n\n" + anchor, 1), encoding="utf-8")
+
+
+def verify_quick_stage_profile(log):
+    # These elapsed phases are exclusive on the calling thread. Codec work
+    # can also run asynchronously inside the platform or in another process.
+    stages = (
+        "IO_DISPATCH", "MUTEX", "SOURCE_OPEN", "CODEC_CREATE", "CODEC_START", "CODEC_RELEASE",
+        "FLUSH", "SEEK", "IDR", "INPUT_STATUS", "INPUT_EMPTY", "OUTPUT_STATUS", "OUTPUT_EMPTY",
+        "GET_INPUT", "EXTRACT_READ", "EXTRACT_ADVANCE", "QUEUE", "GET_IMAGE", "FRAME_SAMPLE",
+        "RELEASE_OUTPUT", "SCORE",
+    )
+    rows = {"QUICK_PROFILE_BEGIN": [], "QUICK_PROFILE_TAKE": [], "QUICK_PROFILE_RECEIPT": []}
+    for line in log.read_text(encoding="utf-8").splitlines():
+        tag, _, fields = line.partition(" ")
+        if tag in rows:
+            rows[tag].append(dict(field.split("=", 1) for field in fields.split()))
+    starts = rows["QUICK_PROFILE_BEGIN"]
+    receipts = rows["QUICK_PROFILE_RECEIPT"]
+    takes = rows["QUICK_PROFILE_TAKE"]
+    if ([r["mode"] for r in receipts] != ["control", "hd"] or
+            [(r["mode"], r["pid"]) for r in starts] != [(r["mode"], r["pid"]) for r in receipts] or
+            len({r["pid"] for r in receipts}) != 2 or
+            any(t["pid"] not in {r["pid"] for r in receipts} for t in takes)):
+        raise ValueError("Expected separate cold control and 1080p profiles with complete receipts")
+    for row in receipts:
+        hd = row["mode"] == "hd"
+        expected = [500_000, 250_000, None, 1_000_000, 1_500_000] if hd else [500_000, None]
+        failures = row["failures"].split(",")
+        offsets = row["offsetsUs"].split(",")
+        progress = [] if row["progress"] == "-" else [int(i) for i in row["progress"].split(",")]
+        recorded = [t for t in takes if t["pid"] == row["pid"]]
+        timed_out = row["timeout"] == "true"
+        elapsed = int(row["analysisNs"])
+        if (row["timeout"] not in {"true", "false"} or elapsed <= 0 or
+                len(failures) != len(expected) + 1 or len(offsets) != len(expected) or
+                not 1 <= len(recorded) <= len(failures) or
+                [int(t["take"]) for t in recorded] != list(range(len(recorded))) or
+                progress != list(range(len(progress))) or len(progress) > len(recorded)):
+            raise ValueError("Invalid Quick progress or missing per-take profile")
+        if timed_out:
+            if (not hd or elapsed < 44_900_000_000 or "QUICK_TIME_LIMIT" not in failures or
+                    any(f not in {"-", "QUICK_TIME_LIMIT"} for f in failures) or
+                    any(f != "QUICK_TIME_LIMIT" for f in failures[len(recorded):])):
+                raise ValueError("Expected an actual Quick deadline, not a decoder failure")
+        elif any(f != "-" for f in failures) or len(progress) != len(failures):
+            raise ValueError("A finished Quick profile must evaluate the entire fixture set")
+
+        total_wall = {stage: 0 for stage in stages}
+        total_cpu = dict(total_wall)
+        read_ns = 0
+        for i, receipt in enumerate(recorded):
+            values = [int(receipt[key]) for key in
+                      ("scored", "retained", "samplesObserved", "inWindow", "decoded", "packets")]
+            if values[0] < 0 or values != sorted(values) or int(receipt["acquireNs"]) <= 0:
+                raise ValueError("Inconsistent packet, output, sample or matcher counts")
+            ready = receipt["status"] == "READY"
+            score_done = receipt["scoreDone"] == "true"
+            if (receipt["scoreDone"] not in {"true", "false"} or
+                    not 0 <= int(receipt["windowsDone"]) <= int(receipt["windowAttempts"]) or
+                    (not ready and (receipt["status"] != "CANCELLED" or i != len(recorded) - 1 or
+                                    failures[i] != "QUICK_TIME_LIMIT" or values[1] != 0)) or
+                    (ready and (values[1] <= 0 or int(receipt["windowsDone"]) != (3 if hd or i == 0 else 1))) or
+                    (values[-2] > 0 and receipt["codec"] == "-") or
+                    (i in progress and not (ready and score_done and values[0] == values[1]))):
+                raise ValueError("Decode or scoring receipts disagree with the production result")
+            per_take_read = 0
+            for stage in stages:
+                wall, cpu, calls = (int(n) for n in receipt[stage].split(","))
+                if (wall < 0 or calls < 0 or cpu < -1 or cpu > wall or (calls == 0 and (wall != 0 or cpu != 0))
+                        or (stage == "SCORE" and calls != int(values[0] > 0))):
+                    raise ValueError(f"Invalid phase measurement: {stage}")
+                if stage != "SCORE":
+                    per_take_read += wall
+                total_wall[stage] += wall
+                total_cpu[stage] = -1 if cpu < 0 or total_cpu[stage] < 0 else total_cpu[stage] + cpu
+            acquire = int(receipt["acquireNs"])
+            if per_take_read > acquire:
+                raise ValueError("Stage timings overlap or lie outside the bounded read")
+            read_ns += acquire
+
+        if read_ns + total_wall["SCORE"] > elapsed:
+            raise ValueError("Read and scoring exceed the estimated wall time")
+        for i, (observed, target) in enumerate(zip(offsets, expected, strict=True), start=1):
+            if failures[i] == "QUICK_TIME_LIMIT":
+                if observed != "null":
+                    raise ValueError("A timed-out track must not be treated as a completed proposal")
+            elif target is None:
+                if observed != "null":
+                    raise ValueError("The unrelated video must not match")
+            elif observed == "null" or not abs(float(observed) - target) <= 2_000:
+                raise ValueError(f"Known offset did not survive the observational overlay: {row['mode']} track {i}")
+        if hd:
+            if row["playback"] != "1920x1080":
+                raise ValueError("Missing full native playback load")
+            validate_playback(row)
+            print_playback([row], "quick-stage-profile")
+        elif row["playback"] != "off":
+            raise ValueError("Unexpected calibration load")
+        if not all(total_wall[s] > 0 for s in ("QUEUE", "GET_IMAGE", "FRAME_SAMPLE", "SCORE")):
+            raise ValueError("Profile is missing decoded pictures or timing for the expected path")
+        accounted = sum(total_wall.values())
+        print(f"QUICK_PROFILE_VALID mode={row['mode']} timeout={row['timeout']} elapsedNs={elapsed} "
+              f"readNs={read_ns} unassignedNs={elapsed - accounted} "
+              f"packets={sum(int(t['packets']) for t in recorded)} "
+              f"decoded={sum(int(t['decoded']) for t in recorded)} "
+              f"scored={sum(int(t['scored']) for t in recorded)}")
+        for stage in sorted(stages, key=total_wall.get, reverse=True):
+            print(f"QUICK_PROFILE_PHASE mode={row['mode']} name={stage} wallNs={total_wall[stage]} "
+                  f"callerCpuNs={total_cpu[stage]} sharePct={100 * total_wall[stage] / elapsed:.3f}")
 
 
 def compare_complete_quick(log, pairs, platform_workers=False):
@@ -1031,6 +1306,8 @@ def main():
     parser.add_argument("--verify-wider-partial", action="store_true", help="Check native receipts after an interrupted Quick window")
     parser.add_argument("--prepare-complete-quick", action="store_true", help="Add observation hooks in disposable Quick decoder")
     parser.add_argument("--compare-complete-quick", type=int, choices=[1, 5], help="Qualify whole-scan evidence")
+    parser.add_argument("--prepare-quick-profile", action="store_true", help="Observe unchanged Quick on the hosted emulator")
+    parser.add_argument("--verify-quick-profile", action="store_true", help="Validate stage and partial-window receipts")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
     parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
@@ -1045,6 +1322,12 @@ def main():
         return
     if args.compare_complete_quick:
         compare_complete_quick(args.directory, args.compare_complete_quick)
+        return
+    if args.prepare_quick_profile:
+        prepare_complete_quick(args.directory, stage_profile=True)
+        return
+    if args.verify_quick_profile:
+        verify_quick_stage_profile(args.directory)
         return
     if args.prepare_platform_workers:
         prepare_complete_quick(args.directory, platform_workers=True)

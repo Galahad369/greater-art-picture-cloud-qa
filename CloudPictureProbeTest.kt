@@ -1804,3 +1804,149 @@ GA_PLATFORM_WORKERS_TEST_END */
     }
 
 GA_IMAGE_SURFACE_TEST_END */
+
+/* GA_QUICK_STAGE_TEST_BEGIN
+    @Test fun stagesOfUnchangedQuick(): Unit = runBlocking {
+        val mode = requireNotNull(InstrumentationRegistry.getArguments().getString("gaQuickProfile"))
+        require(mode == "control" || mode == "hd")
+        val hd = mode == "hd"
+        val prefix = if (hd) "hd/" else ""
+        val duration = if (hd) 72_000L else 36_000L
+        val reference = fixture("${prefix}reference.mp4", duration)
+        val companions = buildList {
+            add(fixture("${prefix}shift-500ms.mp4", duration + 500L))
+            if (hd) add(fixture("hd/shift-250ms.mp4", duration + 250L))
+            add(fixture("${prefix}unrelated.mp4", duration))
+            if (hd) {
+                add(fixture("hd/shift-1000ms.mp4", duration + 1_000L))
+                add(fixture("hd/shift-1500ms.mp4", duration + 1_500L))
+            }
+        }
+        val playback = if (hd) PlaybackProbe(fixture("hd/playback.mp4", duration)) else null
+        val profile = CloudQuickStages()
+        val engine = StackPictureAlign(instrumentation.targetContext).apply { cloudQuickStages = profile }
+        val progress = mutableListOf<Int>()
+        try {
+            playback?.start()
+            if (hd) delay(500)
+            val idleStart = playback?.snapshot()
+            if (hd) delay(2_000)
+            val scanStart = playback?.snapshot()
+            val pid = Process.myPid()
+            Log.i("GA-QuickStages", "QUICK_PROFILE_BEGIN mode=$mode pid=$pid")
+            val start = SystemClock.elapsedRealtimeNanos()
+            val result = engine.estimateAll(reference, companions, StackPictureSearch.QUICK, progress::add)
+            val elapsed = SystemClock.elapsedRealtimeNanos() - start
+            val scanEnd = playback?.snapshot()
+            val load = if (hd) {
+                "playback=1920x1080 " + requireNotNull(scanStart).reportSince(requireNotNull(idleStart), "idle") +
+                    " " + requireNotNull(scanEnd).reportSince(scanStart, "scan")
+            } else "playback=off"
+            val failures = (listOf(reference) + companions).joinToString(",") { result.failures[it.path]?.name ?: "-" }
+            val offsets = companions.joinToString(",") { result.matches[it.path]?.takeIf { match -> match.confident }?.offsetUs.toString() }
+            for (take in profile.takes) Log.i("GA-QuickStages", take.report(pid))
+            Log.i("GA-QuickStages", "QUICK_PROFILE_RECEIPT mode=$mode pid=$pid analysisNs=$elapsed " +
+                "timeout=${result.quickTimedOut} progress=${progress.joinToString(",").ifEmpty { "-" }} " +
+                "failures=$failures offsetsUs=$offsets $load")
+        } finally {
+            playback?.close()
+        }
+    }
+GA_QUICK_STAGE_TEST_END */
+
+/* GA_QUICK_STAGE_TYPES_BEGIN
+internal enum class CloudQuickStage {
+    IO_DISPATCH, MUTEX, SOURCE_OPEN, CODEC_CREATE, CODEC_START, CODEC_RELEASE, FLUSH, SEEK, IDR,
+    INPUT_STATUS, INPUT_EMPTY, OUTPUT_STATUS, OUTPUT_EMPTY, GET_INPUT, EXTRACT_READ, EXTRACT_ADVANCE,
+    QUEUE, GET_IMAGE, FRAME_SAMPLE, RELEASE_OUTPUT, SCORE,
+}
+
+internal class CloudQuickStages {
+    val takes = ArrayList<CloudQuickTake>()
+
+    fun begin() = CloudQuickTake(takes.size).also(takes::add)
+    fun current() = takes.last()
+}
+
+internal class CloudQuickTake(private val index: Int) {
+    private val began = SystemClock.elapsedRealtimeNanos()
+    private var acquireNs = 0L
+    private var status = "CANCELLED"
+    private var retained = 0
+    private var fallbacks = 0
+    private val wallNs = LongArray(CloudQuickStage.entries.size)
+    private val cpuNs = LongArray(wallNs.size)
+    private val calls = IntArray(wallNs.size)
+    val codecs = linkedSetOf<String>()
+    var packets = 0
+    var decoded = 0
+    var inWindow = 0
+    var samplesObserved = 0
+    var windowAttempts = 0
+    var windowsDone = 0
+    var scored = 0
+    var scoreDone = false
+
+    fun record(stage: CloudQuickStage, wall: Long, cpu: Long) {
+        val slot = stage.ordinal
+        wallNs[slot] += wall
+        if (cpu < 0 || cpuNs[slot] < 0) cpuNs[slot] = -1 else cpuNs[slot] += cpu
+        calls[slot]++
+    }
+
+    fun elapsed(stage: CloudQuickStage, start: Long) {
+        record(stage, SystemClock.elapsedRealtimeNanos() - start, -1L)
+    }
+
+    fun capture(result: StackPictureReadResult) {
+        when (result) {
+            is StackPictureReadResult.Ready -> {
+                status = "READY"
+                retained = result.samples.frames.size
+                fallbacks = result.samples.fallbackWindows.size
+            }
+            is StackPictureReadResult.Failed -> status = result.reason.name
+        }
+    }
+
+    fun finish() { acquireNs = SystemClock.elapsedRealtimeNanos() - began }
+
+    fun report(pid: Int) = buildString {
+        append("QUICK_PROFILE_TAKE pid=$pid take=$index status=$status acquireNs=$acquireNs ")
+        append("packets=$packets decoded=$decoded inWindow=$inWindow samplesObserved=$samplesObserved ")
+        append("retained=$retained windowsDone=$windowsDone windowAttempts=$windowAttempts fallbacks=$fallbacks ")
+        append("scored=$scored scoreDone=$scoreDone codec=${codecs.joinToString(",").ifEmpty { "-" }}")
+        for (stage in CloudQuickStage.entries) {
+            val i = stage.ordinal
+            append(" ${stage.name}=${wallNs[i]},${cpuNs[i]},${calls[i]}")
+        }
+    }
+}
+
+private inline fun <T> CloudQuickTake?.measure(stage: CloudQuickStage, block: () -> T): T {
+    if (this == null) return block()
+    val start = SystemClock.elapsedRealtimeNanos()
+    val cpuStart = android.os.Debug.threadCpuTimeNanos()
+    try {
+        return block()
+    } finally {
+        val cpuEnd = android.os.Debug.threadCpuTimeNanos()
+        record(stage, SystemClock.elapsedRealtimeNanos() - start,
+            if (cpuStart < 0 || cpuEnd < cpuStart) -1L else cpuEnd - cpuStart)
+    }
+}
+
+private inline fun CloudQuickTake?.dequeue(status: CloudQuickStage, empty: CloudQuickStage, block: () -> Int): Int {
+    if (this == null) return block()
+    val start = SystemClock.elapsedRealtimeNanos()
+    val cpuStart = android.os.Debug.threadCpuTimeNanos()
+    var stage = status
+    try {
+        return block().also { if (it == MediaCodec.INFO_TRY_AGAIN_LATER) stage = empty }
+    } finally {
+        val cpuEnd = android.os.Debug.threadCpuTimeNanos()
+        record(stage, SystemClock.elapsedRealtimeNanos() - start,
+            if (cpuStart < 0 || cpuEnd < cpuStart) -1L else cpuEnd - cpuStart)
+    }
+}
+GA_QUICK_STAGE_TYPES_END */
