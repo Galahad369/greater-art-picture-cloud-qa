@@ -15,6 +15,7 @@ on:
           - decoder-complete-quick
           - decoder-image-surface
           - wider-reuse
+          - wider-partial
           - wider-playback
           - review-freshness
           - stack-flow

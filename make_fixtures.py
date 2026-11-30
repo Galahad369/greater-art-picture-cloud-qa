@@ -328,11 +328,15 @@ def wider_observation_source(source):
     replace("val windows = if (reference == null)", "val windows = cloudRaw?.windows ?: if (reference == null)")
     replace("val windowFrames = ArrayList<StackPictureFrame>()",
             "val windowFrames = ArrayList<StackPictureFrame>()\n"
-            "                val cloudAttempt = cloudRaw?.let { CloudRawPictureAttempt(window, it.rawOnly) }")
+            "                val cloudAttempt = cloudRaw?.let { CloudRawPictureAttempt(window, it.rawOnly, it.onFrame) }")
     replace("windowFrames, batchBuffers = useLocal)\n                    ) throw IncompleteLocalDecode()",
             "windowFrames, batchBuffers = useLocal, cloudAttempt = cloudAttempt)\n"
             "                    ) throw IncompleteLocalDecode()\n"
-            "                    if (cloudAttempt != null) requireNotNull(cloudRaw).blocks += cloudAttempt")
+            """                    if (cloudAttempt != null) {
+                        currentCoroutineContext().ensureActive()
+                        cloudAttempt.markComplete()
+                        requireNotNull(cloudRaw).blocks += cloudAttempt
+                    }""")
     replace("        batchBuffers: Boolean,\n    ): Boolean {",
             "        batchBuffers: Boolean,\n        cloudAttempt: CloudRawPictureAttempt?,\n    ): Boolean {")
     replace("val submittedTimes = if (batchBuffers)", "val submittedTimes = if (batchBuffers || cloudAttempt != null)")
@@ -351,15 +355,29 @@ def wider_observation_source(source):
 internal class CloudRawPictureRead(
     val windows: List<StackPictureWindow>? = null,
     val rawOnly: Boolean = false,
+    val onFrame: ((CloudRawPictureAttempt) -> Unit)? = null,
 ) {
     val blocks = ArrayList<CloudRawPictureAttempt>()
 }
-internal class CloudRawPictureAttempt(val window: StackPictureWindow, val rawOnly: Boolean) {
+internal class CloudRawPictureAttempt(
+    val window: StackPictureWindow,
+    val rawOnly: Boolean,
+    private val onFrame: ((CloudRawPictureAttempt) -> Unit)?,
+) {
     val frames = ArrayList<CloudRawPicture>()
     var packets = 0
+    var complete = false
+        private set
+
     fun retain(timeUs: Long, luma: FloatArray) {
-        check(frames.size < 16_000)
+        check(!complete && frames.size < 16_000)
         frames += CloudRawPicture(timeUs, ByteArray(luma.size) { luma[it].toInt().toByte() })
+        onFrame?.invoke(this)
+    }
+
+    fun markComplete() {
+        check(!complete && frames.isNotEmpty() && packets > 0)
+        complete = true
     }
 }
 internal data class CloudRawPicture(val timeUs: Long, val luma: ByteArray)
@@ -452,6 +470,40 @@ def verify_stack_flow_receipt(path, phase):
     if (wants_video and int(row["pauseEvents"]) != 0) or (not wants_video and int(row["pauseEvents"]) < 1):
         raise ValueError("Unexpected transport state during picture analysis")
     print(f"STACK_FLOW_{phase.upper()}=QUALIFIED " + records[-1])
+
+
+def verify_wider_partial(path):
+    prefix = "WIDER_PARTIAL_RECEIPT "
+    rows = [dict(field.split("=", 1) for field in line[len(prefix):].split())
+            for line in path.read_text(encoding="utf-8").splitlines() if line.startswith(prefix)]
+    if [row["case"] for row in rows] != ["wider60", "hd"] or len({row["pid"] for row in rows}) != 2:
+        raise ValueError("Missing distinct high-cadence and 1080p native trials")
+    for row, counts, expected in zip(rows, ((2166, 3786), (1728, 1740)), (27_000_000.0, 500_000.0), strict=True):
+        observed = tuple(map(int, row["rawCount"].split(",")))
+        full_packets = tuple(map(int, row["fullPackets"].split(",")))
+        retry_packets = tuple(map(int, row["retryPackets"].split(",")))
+        if (row["completed"] != "1" or row["interruptedFrames"] != "8" or row["rejectedPartial"] != "true"
+                or row["interruptionReDecoded"] != "true" or observed != counts
+                or not 0 < int(row["seedMs"]) <= 45_000 or min(int(row[key]) for key in ("fullMs", "retryMs")) <= 0
+                or not abs(float(row["baselineUs"]) - expected) <= 2_000
+                or float(row["retryUs"]) != float(row["baselineUs"])
+                or len(full_packets) != 2 or len(retry_packets) != 2
+                or not all(0 < retry < full and full >= frames
+                           for retry, full, frames in zip(retry_packets, full_packets, counts, strict=True))):
+            raise ValueError("Interrupted Quick reuse did not preserve the full Wider result or reduce packet reads")
+        for field in ("Raw", "Scored"):
+            hashes = row["full" + field].split(",")
+            if (row["full" + field] != row["retry" + field] or len(hashes) != 2
+                    or not all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in hashes)):
+                raise ValueError("Native frame evidence changed after the interrupted Quick scan")
+        if row["case"] == "hd":
+            for phase in ("full", "retry"):
+                if any(int(row[phase + key]) <= 0 for key in ("Ms", "Position", "Rendered", "Ui")) or any(
+                    int(row[phase + key]) < 0 for key in ("Dropped", "Missed", "Missing", "Buffer", "Gaps")
+                ):
+                    raise ValueError("Missing contemporaneous native playback")
+        print(f"WIDER_PARTIAL_PARITY=PASS case={row['case']} offsetUs={row['retryUs']} "
+              f"fullPackets={row['fullPackets']} retryPackets={row['retryPackets']}")
 
 
 def complete_quick_source(source):
@@ -758,12 +810,16 @@ def main():
     parser.add_argument("--verify-review-receipt", choices=["baseline", "candidate"], help="Require the intended red or green Apply test")
     parser.add_argument("--prepare-stack-flow", action="store_true", help="Stage the real Stack flow and generated fixtures")
     parser.add_argument("--verify-stack-flow", choices=["baseline", "candidate"], help="Require actual native Stack receipt")
+    parser.add_argument("--verify-wider-partial", action="store_true", help="Check native receipts after an interrupted Quick window")
     parser.add_argument("--prepare-complete-quick", action="store_true", help="Add observation hooks in disposable Quick decoder")
     parser.add_argument("--compare-complete-quick", type=int, choices=[1, 5], help="Qualify whole-scan evidence")
     parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
     parser.add_argument("--compare-image-surface", choices=["matched", "conflicting"], help="Compare equal-frame ImageReader evidence")
     parser.add_argument("--surface-pairs", type=int, choices=[1, 2], default=1, help="Cold comparison pairs expected for this case")
     args = parser.parse_args()
+    if args.verify_wider_partial:
+        verify_wider_partial(args.directory)
+        return
     if args.prepare_complete_quick:
         prepare_complete_quick(args.directory)
         return

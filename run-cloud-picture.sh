@@ -30,6 +30,7 @@ case "$mode" in
   decoder-complete-quick) fixture_options=(); worker_load=off ;;
   decoder-image-surface) fixture_options=(); worker_load=off ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
+  wider-partial) fixture_options=(); worker_load=off ;;
   wider-playback) fixture_options=(); worker_load=off ;;
   review-freshness) fixture_options=(); worker_load=off ;;
   stack-flow) fixture_options=(); worker_load=off ;;
@@ -129,20 +130,23 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-image-surface || $mode == wider-reuse || $mode == wider-playback || $mode == stack-flow ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-image-surface || $mode == wider-reuse || $mode == wider-partial || $mode == wider-playback || $mode == stack-flow ]]; then
   hd_options=(--hd)
   if [[ $mode == decoder-reference || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
-  if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
+  if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-partial || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
   sha256sum "$test_assets/hd/"*.mp4
 fi
-if [[ $mode == wider-reuse || $mode == wider-playback ]]; then
-  if [[ $mode == wider-reuse ]]; then
+if [[ $mode == wider-reuse || $mode == wider-partial || $mode == wider-playback ]]; then
+  if [[ $mode == wider-reuse || $mode == wider-partial ]]; then
     python3 -B "$kit/make_fixtures.py" --wider-fixtures "$test_assets/wider60"
     sha256sum "$test_assets/wider60/"*.mp4
   fi
   python3 -B "$kit/make_fixtures.py" --overlay-wider \
     "$android_project/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt"
+  if [[ $mode == wider-partial ]]; then
+    sha256sum "$kit/CloudPictureProbeTest.kt" "$android_project/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt"
+  fi
   install -m 0644 "$kit/CloudPictureProbeTest.kt" "$test_source"
 else
   # The extra tests depend on observation hooks installed only in Wider mode.
@@ -390,6 +394,21 @@ if [[ $mode == wider-reuse ]]; then
   done
   "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudWide:I'
   echo "WIDER_NATIVE_PARITY_PASS (synthetic fixtures, not an A55 or release gate)"
+fi
+
+if [[ $mode == wider-partial ]]; then
+  wider_probe='com.local.listentomusic.playback.CloudWiderReuseProbeTest'
+  for partial_case in wider60 hd; do
+    "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+    if ! run_test "wider-partial-$partial_case" 'OK (1 test)' -e class "$wider_probe#widerAfterInterruptedQuick" \
+      -e gaPartialCase "$partial_case"; then
+      "$adb" -s "$serial" logcat -d -s 'GA-CloudWidePartial:I' 'GA-StackPictureDecode:I' 'GA-CloudCleanup:I'
+      exit 6
+    fi
+  done
+  "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudWidePartial:I' | tr -d '\r' | tee "$scratch/wider-partial.log"
+  python3 -B "$kit/make_fixtures.py" --verify-wider-partial "$scratch/wider-partial.log"
+  exit 0
 fi
 
 if [[ $mode == wider-playback ]]; then

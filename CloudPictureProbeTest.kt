@@ -35,8 +35,10 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -541,6 +543,107 @@ class CloudWiderReuseProbeTest {
         qualify("hd-$order-first", full, reused, seed)
     }
 
+    @Test fun widerAfterInterruptedQuick(): Unit = runBlocking {
+        val case = requireNotNull(InstrumentationRegistry.getArguments().getString("gaPartialCase"))
+        require(case == "wider60" || case == "hd")
+        val hd = case == "hd"
+        val reference = fixture("$case/reference.mp4", if (hd) 72_000 else 36_100)
+        val companion = if (hd) fixture("hd/shift-500ms.mp4", 72_500) else fixture("wider60/shift-27s.mp4", 63_100)
+        val seedStart = SystemClock.elapsedRealtime()
+        val (primarySeed, interrupted) = withTimeout(45_000L) {
+            val primary = read(reference, StackPictureSearch.QUICK, local = hd)
+            primary to interruptQuick(companion, primary.samples.windows, local = hd)
+        }
+        val seedMs = SystemClock.elapsedRealtime() - seedStart
+        val (completed, cut) = interrupted
+        assertEquals(1, completed.size)
+        assertEquals(8, cut.frames.size)
+        assertTrue(!cut.complete && cut.window.startUs > completed.single().window.endUs)
+        try {
+            fillGaps(companion, completed + cut)
+            error("The reuse guard admitted an interrupted window")
+        } catch (failure: IllegalArgumentException) {
+            assertEquals("Only completed windows can be reused", failure.message)
+        }
+
+        val playback = if (hd) CloudPictureProbeTest.PlaybackProbe(fixture("hd/playback.mp4", 72_000)) else null
+        val receipt = try {
+            playback?.start()
+            val before = playback?.snapshot()
+            val fullStart = SystemClock.elapsedRealtime()
+            val full = read(reference, StackPictureSearch.WIDE)
+            val copy = read(companion, StackPictureSearch.WIDE)
+            val baseline = offset(full.samples.frames, copy.samples.frames)
+            val fullMs = SystemClock.elapsedRealtime() - fullStart
+            val between = playback?.snapshot()
+            val retryStart = SystemClock.elapsedRealtime()
+            val reused = fillGaps(reference, primarySeed)
+            val copyReused = fillGaps(companion, completed)
+            val candidate = offset(reused.frames, copyReused.frames)
+            val retryMs = SystemClock.elapsedRealtime() - retryStart
+            val after = playback?.snapshot()
+
+            assertEquals("Keep the expected match in the full search", if (hd) 500_000.0 else 27_000_000.0, baseline, 2_000.0)
+            assertEquals("Keep the continuous Wider offset", baseline, candidate, 0.0)
+            val fullRaw = listOf(full, copy).map { rawFingerprint(it.trace.blocks) }
+            val joinedRaw = listOf(reused, copyReused).map { rawFingerprint(it.blocks) }
+            val fullScored = listOf(full, copy).map { selectedFingerprint(it.samples.frames) }
+            val joinedScored = listOf(reused, copyReused).map { selectedFingerprint(it.frames) }
+            assertEquals("Keep native PTS and luma over every gap", fullRaw, joinedRaw)
+            assertEquals("Sample the rejoined timeline continuously", fullScored, joinedScored)
+            assertTrue("Decode the whole interrupted window on retry", copyReused.gaps.trace.blocks.any {
+                it.window.startUs <= cut.window.startUs && it.window.endUs >= cut.window.endUs
+            })
+            assertTrue("Read fewer packets on the retry for both tracks",
+                reused.gaps.packets < full.packets && copyReused.gaps.packets < copy.packets)
+            assertEquals(full.samples.decoderNames, reused.gaps.samples.decoderNames)
+            assertEquals(copy.samples.decoderNames, copyReused.gaps.samples.decoderNames)
+
+            "WIDER_PARTIAL_RECEIPT case=$case pid=${Process.myPid()} completed=${completed.size} interruptedFrames=${cut.frames.size} " +
+                "rejectedPartial=true interruptionReDecoded=true seedMs=$seedMs baselineUs=$baseline retryUs=$candidate " +
+                "fullMs=$fullMs retryMs=$retryMs fullPackets=${full.packets},${copy.packets} " +
+                "retryPackets=${reused.gaps.packets},${copyReused.gaps.packets} " +
+                "rawCount=${fullRaw.joinToString(",") { it.first.toString() }} " +
+                "fullRaw=${fullRaw.joinToString(",") { it.second }} retryRaw=${joinedRaw.joinToString(",") { it.second }} " +
+                "fullScored=${fullScored.joinToString(",")} retryScored=${joinedScored.joinToString(",")}" +
+                if (before != null && between != null && after != null)
+                    " " + between.reportSince(before, "full") + " " + after.reportSince(between, "retry") else ""
+        } finally {
+            playback?.close()
+        }
+        Log.i("GA-CloudWidePartial", receipt)
+    }
+
+    private suspend fun interruptQuick(
+        file: MediaFile,
+        reference: List<StackPictureWindow>,
+        local: Boolean,
+    ): Pair<List<CloudRawPictureAttempt>, CloudRawPictureAttempt> = coroutineScope {
+        val forced = CancellationException("Synthetic Quick stopped inside the second window")
+        lateinit var trace: CloudRawPictureRead
+        var cut: CloudRawPictureAttempt? = null
+        val scan = async {
+            val job = requireNotNull(currentCoroutineContext()[Job])
+            trace = CloudRawPictureRead(onFrame = { attempt ->
+                if (trace.blocks.size == 1 && attempt.frames.size == 8) {
+                    cut = attempt
+                    job.cancel(forced)
+                    job.ensureActive()
+                }
+            })
+            engine.readSamples(file, StackPictureSearch.QUICK, reference, allowLocalAvc = local, cloudRaw = trace)
+        }
+        try {
+            scan.await()
+            error("Quick finished without the requested interruption")
+        } catch (cancel: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            check(cancel.message == forced.message && cut != null) { "Unexpected Quick cancellation" }
+            scan.join()
+        }
+        trace.blocks.toList() to requireNotNull(cut)
+    }
+
     @Test fun widerPlaybackTrial(): Unit = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val pair = requireNotNull(args.getString("gaWiderPair")).toInt()
@@ -633,21 +736,27 @@ class CloudWiderReuseProbeTest {
     }
 
     private suspend fun fillGaps(file: MediaFile, seed: Read): Retry {
+        check(seed.samples.windows.size == 3)
+        return fillGaps(file, seed.trace.blocks)
+    }
+
+    private suspend fun fillGaps(file: MediaFile, saved: List<CloudRawPictureAttempt>): Retry {
         val started = SystemClock.elapsedRealtime()
+        require(saved.isNotEmpty() && saved.all { it.complete }) { "Only completed windows can be reused" }
         val end = file.durationMs * 1000L
         var start = 0L
         val windows = buildList {
-            check(seed.samples.windows.size == 3)
-            for (saved in seed.samples.windows) {
-                check(start < saved.startUs && saved.startUs < saved.endUs && saved.endUs < end)
-                add(StackPictureWindow(start, saved.startUs))
-                start = saved.endUs
+            for (block in saved) {
+                val window = block.window
+                check(start < window.startUs && window.startUs < window.endUs && window.endUs < end)
+                add(StackPictureWindow(start, window.startUs))
+                start = window.endUs
             }
             add(StackPictureWindow(start, end))
         }
         val gaps = read(file, StackPictureSearch.WIDE, trace = CloudRawPictureRead(windows, rawOnly = true))
         check(gaps.samples.frames.isEmpty()) { "The retry must not sample each gap separately" }
-        val blocks = (seed.trace.blocks + gaps.trace.blocks).sortedBy { it.window.startUs }
+        val blocks = (saved + gaps.trace.blocks).sortedBy { it.window.startUs }
         val frames = ArrayList<StackPictureFrame>()
         val context = currentCoroutineContext()
         val sampler = StackPictureNearestSampler(30, end) { timeUs, pixels ->
