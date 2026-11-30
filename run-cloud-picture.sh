@@ -230,16 +230,21 @@ echo "SYNTHETIC_CLOUD_SMOKE_PASS (not the owned A55 and not an optimized APK ver
 
 if [[ $mode == decoder-image-surface ]]; then
   for surface_case in matched conflicting; do
-    for output in buffer reader; do
-      "$adb" -s "$serial" shell am force-stop com.local.listentomusic
-      if ! run_test "image-surface-$surface_case-$output" 'OK (1 test)' -e class "$probe#imageSurfaceProbe" \
-        -e gaSurfaceCase "$surface_case" -e gaAnalysisOutput "$output"; then
-        "$adb" -s "$serial" logcat -d -s 'GA-ImageSurface:I' 'GA-StackPictureDecode:I' 'GA-CloudCleanup:I' 'AndroidRuntime:E'
-        exit 6
-      fi
+    pairs=2
+    if [[ $surface_case == conflicting ]]; then pairs=1; fi
+    for ((pair=1; pair<=pairs; pair++)); do
+      if [[ $surface_case == matched && $pair == 1 ]]; then order=(reader buffer); else order=(buffer reader); fi
+      for output in "${order[@]}"; do
+        "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+        if ! run_test "image-surface-$surface_case-$pair-$output" 'OK (1 test)' -e class "$probe#imageSurfaceProbe" \
+          -e gaSurfaceCase "$surface_case" -e gaSurfacePair "$pair" -e gaAnalysisOutput "$output"; then
+          "$adb" -s "$serial" logcat -d -s 'GA-ImageSurface:I' 'GA-StackPictureDecode:I' 'GA-CloudCleanup:I' 'AndroidRuntime:E'
+          exit 6
+        fi
+      done
+      "$adb" -s "$serial" logcat -d -v raw -s 'GA-ImageSurface:I' | tr -d '\r' | tee "$scratch/image-surface.log"
+      python3 -B "$kit/make_fixtures.py" --compare-image-surface "$surface_case" --surface-pairs "$pair" "$scratch/image-surface.log"
     done
-    "$adb" -s "$serial" logcat -d -v raw -s 'GA-ImageSurface:I' | tr -d '\r' | tee "$scratch/image-surface.log"
-    python3 -B "$kit/make_fixtures.py" --compare-image-surface "$surface_case" "$scratch/image-surface.log"
   done
   exit 0
 fi

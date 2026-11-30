@@ -1321,7 +1321,8 @@ GA_COMPLETE_QUICK_TEST_END */
         val args = InstrumentationRegistry.getArguments()
         val case = requireNotNull(args.getString("gaSurfaceCase"))
         val output = requireNotNull(args.getString("gaAnalysisOutput"))
-        require(output == "buffer" || output == "reader")
+        val pair = requireNotNull(args.getString("gaSurfacePair")).toInt()
+        require((output == "buffer" || output == "reader") && pair in 1..2)
         val reference = fixture("hd/reference.mp4", 72_000)
         val companion = when (case) {
             "matched" -> fixture("hd/shift-500ms.mp4", 72_500)
@@ -1342,10 +1343,34 @@ GA_COMPLETE_QUICK_TEST_END */
         val receipt = try {
             playback.start()
             delay(500)
-            val idleStart = playback.snapshot()
-            delay(2_000)
-            val scanStart = playback.snapshot()
-            Log.i("GA-ImageSurface", "begin case=$case output=$output pid=${Process.myPid()}")
+            var idleStart = playback.snapshot()
+            var scanStart = idleStart
+            var readyWindow = 0
+            for (attempt in 1..3) {
+                delay(2_000)
+                scanStart = playback.snapshot()
+                val windowMs = scanStart.ms - idleStart.ms
+                val positionMs = scanStart.position - idleStart.position
+                val rendered = scanStart.rendered - idleStart.rendered
+                val dropped = scanStart.dropped - idleStart.dropped
+                val ready = windowMs in 1_900L..2_800L &&
+                    positionMs * 10 in (windowMs * 9)..(windowMs * 11) &&
+                    rendered * 1_000L >= windowMs * 22 && dropped >= 0 &&
+                    dropped * 20 <= rendered + dropped && scanStart.gaps == idleStart.gaps &&
+                    scanStart.bufs == idleStart.bufs && scanStart.missing == idleStart.missing
+                Log.i("GA-ImageSurface", "surfaceWarmup=$case output=$output pair=$pair pid=${Process.myPid()} " +
+                    "attempt=$attempt ready=$ready " + scanStart.reportSince(idleStart, "idle"))
+                if (ready) {
+                    readyWindow = attempt
+                    break
+                }
+                idleStart = scanStart
+            }
+            if (readyWindow == 0) {
+                Log.i("GA-ImageSurface", "IMAGE_SURFACE_PRECHECK_BLOCKED case=$case output=$output pair=$pair pid=${Process.myPid()}")
+                return@runBlocking
+            }
+            Log.i("GA-ImageSurface", "begin case=$case output=$output pair=$pair pid=${Process.myPid()}")
             val start = SystemClock.elapsedRealtime()
             val result = engine.estimateAll(reference, listOf(companion), StackPictureSearch.QUICK, progress::add)
             val elapsed = SystemClock.elapsedRealtime() - start
@@ -1362,7 +1387,8 @@ GA_COMPLETE_QUICK_TEST_END */
             }
             val offset = result.matches[companion.path]?.takeIf { it.confident }?.offsetUs
             val failures = result.failures.values.joinToString(",").ifEmpty { "-" }
-            "surfaceCase=$case output=$output pid=${Process.myPid()} analysisMs=$elapsed readMs=$completedReadMs " +
+            "surfaceCase=$case output=$output pair=$pair pid=${Process.myPid()} idleWindow=$readyWindow " +
+                "analysisMs=$elapsed readMs=$completedReadMs " +
                 "progress=${progress.joinToString(",").ifEmpty { "-" }} timeout=${result.quickTimedOut} " +
                 "failures=$failures matchedUs=$offset separate=$separate retained=$retained " +
                 "rawOutputs=${engine.cloudQuickRawOutputs} inWindow=${engine.cloudSurfacePts.size} " +

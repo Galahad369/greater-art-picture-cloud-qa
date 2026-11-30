@@ -665,37 +665,55 @@ def compare_complete_quick(log, pairs):
         print(f"QUICK_FULL_REDUCTION_PCT={gain:.2f} target20={'MET' if gain >= 20 else 'NOT_MET'}")
 
 
-def compare_image_surface(log, case):
+def steady_surface_playback(row, phase):
+    ms, position, rendered, dropped, gaps, buffer, missing = (
+        int(row[phase + key]) for key in ("Ms", "Position", "Rendered", "Dropped", "Gaps", "Buffer", "Missing")
+    )
+    return (ms > 0 and ms * 9 <= position * 10 <= ms * 11 and rendered * 1_000 >= ms * 22
+            and 0 <= dropped * 20 <= rendered + dropped and gaps == buffer == missing == 0)
+
+
+def compare_image_surface(log, case, pairs):
+    lines = log.read_text(encoding="utf-8").splitlines()
     rows = [dict(item.split("=", 1) for item in line.split())
-            for line in log.read_text(encoding="utf-8").splitlines() if line.startswith(f"surfaceCase={case} ")]
-    if ([row["output"] for row in rows] != ["buffer", "reader"]
-            or len({row["pid"] for row in rows}) != 2):
-        raise ValueError("Missing fresh-process buffer and ImageReader observations")
+            for line in lines if line.startswith(f"surfaceCase={case} ")]
+    order = [(str(pair), output) for pair in range(1, pairs + 1)
+             for output in (("reader", "buffer") if case == "matched" and pair == 1 else ("buffer", "reader"))]
+    if ([(row["pair"], row["output"]) for row in rows] != order
+            or len({row["pid"] for row in rows}) != len(rows)):
+        if any(line.startswith(f"IMAGE_SURFACE_PRECHECK_BLOCKED case={case} ") for line in lines):
+            raise ValueError("Playback did not settle before a scan; no comparable timing pair")
+        raise ValueError("Missing fresh-process and counterbalanced ImageReader observations")
     qualified = True
     for row in rows:
-        row["pair"] = case
         validate_playback(row)
+        ready = (1 <= int(row["idleWindow"]) <= 3 and 1_900 <= int(row["idleMs"]) <= 2_800
+                 and steady_surface_playback(row, "idle"))
         offset = row["matchedUs"]
         matches = offset == "null" if case == "conflicting" else offset != "null" and abs(float(offset) - 500_000) <= 2_000
         hashes = row["evidence"].split(",")
-        complete = (row["timeout"] == "false" and row["failures"] == "-" and row["progress"] == "0,1"
+        complete = (ready and row["timeout"] == "false" and row["failures"] == "-" and row["progress"] == "0,1"
                     and row["codec"] == "c2.goldfish.h264.decoder" and row["retained"] == "576,864"
                     and row["separate"] == "2" and row["fallbacks"] == "0" and row["source"] == "1920x1080"
                     and int(row["rawOutputs"]) >= int(row["inWindow"]) >= 1_440
                     and 0 < int(row["readMs"]) <= int(row["analysisMs"]) <= 45_000
                     and matches and len(hashes) == 2
                     and all(re.fullmatch(r"[a-f0-9]{64}", digest) for digest in [row["pts"], *hashes]))
-        print(f"IMAGE_SURFACE_TRIAL case={case} output={row['output']} qualified={complete} "
+        print(f"IMAGE_SURFACE_TRIAL case={case} pair={row['pair']} output={row['output']} qualified={complete} "
               f"elapsedMs={row['analysisMs']} offsetUs={offset} progress={row['progress']} failures={row['failures']} "
               f"inWindow={row['inWindow']} retained={row['retained']} timeout={row['timeout']}")
         qualified &= complete
     if not qualified:
-        raise ValueError("The offscreen A/B did not complete both unchanged accuracy cases")
+        raise ValueError("The offscreen A/B did not complete both arms with unchanged accuracy")
     if any(rows[0][key] != rows[1][key] for key in ("inWindow", "pts", "evidence", "matchedUs")):
         raise ValueError("ImageReader changed decoder timestamps, scored evidence, or the offset")
-    for row in rows:
-        print_playback([row], "image-surface-" + row["output"])
-    print(f"IMAGE_SURFACE_PARITY=PASS case={case} bufferMs={rows[0]['analysisMs']} readerMs={rows[1]['analysisMs']}")
+    for pair in range(1, pairs + 1):
+        pair_rows = {row["output"]: row for row in rows if row["pair"] == str(pair)}
+        playback = all(steady_surface_playback(row, "scan") for row in pair_rows.values())
+        for output, row in pair_rows.items():
+            print_playback([row], f"image-surface-{case}-{pair}-{output}")
+        print(f"IMAGE_SURFACE_PARITY=PASS case={case} pair={pair} bufferMs={pair_rows['buffer']['analysisMs']} "
+              f"readerMs={pair_rows['reader']['analysisMs']} steadyPlayback={playback}")
 
 
 def verify_review_receipt(path, phase):
@@ -744,6 +762,7 @@ def main():
     parser.add_argument("--compare-complete-quick", type=int, choices=[1, 5], help="Qualify whole-scan evidence")
     parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
     parser.add_argument("--compare-image-surface", choices=["matched", "conflicting"], help="Compare equal-frame ImageReader evidence")
+    parser.add_argument("--surface-pairs", type=int, choices=[1, 2], default=1, help="Cold comparison pairs expected for this case")
     args = parser.parse_args()
     if args.prepare_complete_quick:
         prepare_complete_quick(args.directory)
@@ -755,7 +774,7 @@ def main():
         prepare_complete_quick(args.directory, image_reader=True)
         return
     if args.compare_image_surface:
-        compare_image_surface(args.directory, args.compare_image_surface)
+        compare_image_surface(args.directory, args.compare_image_surface, args.surface_pairs)
         return
     if args.prepare_stack_flow:
         prepare_stack_flow(args.directory)
