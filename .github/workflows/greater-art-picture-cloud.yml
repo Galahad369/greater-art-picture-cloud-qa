@@ -21,6 +21,7 @@ on:
           - direct-avc-host
           - direct-avc-android
           - direct-avc-android-low-cpu
+          - direct-avc-stack-ui
           - wider-reuse
           - wider-partial
           - wider-user-flow

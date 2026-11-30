@@ -38,6 +38,7 @@ case "$mode" in
   direct-avc-host) fixture_options=(); worker_load=off ;;
   direct-avc-android) fixture_options=(); worker_load=off; direct_android=default ;;
   direct-avc-android-low-cpu) fixture_options=(); worker_load=off; direct_android=low-cpu ;;
+  direct-avc-stack-ui) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -202,7 +203,7 @@ else
   # The extra tests depend on observation hooks installed only in Wider mode.
   sed '/^\/\/ GA_CLOUD_WIDER_ONLY/,$d' "$kit/CloudPictureProbeTest.kt" >"$test_source"
 fi
-if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $callback_route != off || $direct_android != off ]]; then
+if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == quick-stage-profile || $callback_route != off || ( $direct_android != off && $direct_android != stack-ui ) ]]; then
   decoder_source='greater-art/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt'
   stage=--prepare-complete-quick
   if [[ $mode == decoder-platform-workers ]]; then stage=--prepare-platform-workers; fi
@@ -221,7 +222,21 @@ if [[ $direct_android != off ]]; then
   toolchain="$sdk/ndk/$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
   android_cc="$toolchain/x86_64-linux-android26-clang"
   if [[ ! -x "$android_cc" ]]; then "$sdkmanager" --install "ndk;$ndk"; fi
-  python3 -B "$kit/make_fixtures.py" --prepare-direct-avc-android "$scratch"
+  direct_stage=--prepare-direct-avc-android
+  if [[ $direct_android == stack-ui ]]; then direct_stage=--prepare-direct-avc-stack; fi
+  python3 -B "$kit/make_fixtures.py" "$direct_stage" "$scratch"
+  if [[ $direct_android == stack-ui ]]; then
+    service='greater-art/app/src/main/java/com/local/listentomusic/playback/PlaybackService.kt'
+    controller='greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt'
+    decoder='greater-art/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt'
+    screen='greater-art/app/src/main/java/com/local/listentomusic/ui/StackScreen.kt'
+    git -C "$source_root" apply --recount --directory="$(dirname -- "$controller")" "$scratch/picture-review-guard.patch"
+    git -C "$source_root" apply --recount "$scratch/picture-live-transport.patch"
+    [[ $(git -C "$source_root" diff --name-only) == "$service"$'\n'"$controller"$'\n'"$decoder"$'\n'"$screen" ]]
+    git -C "$source_root" diff --check
+    sha256sum "$source_root/$service" "$source_root/$controller" "$source_root/$decoder" "$source_root/$screen" \
+      "$(dirname -- "$test_source")/CloudDirectAvcStackTest.kt" "$test_assets/direct-stack/"*.mp4
+  fi
   git init -q "$scratch/ffmpeg"
   git -C "$scratch/ffmpeg" fetch --depth=1 https://github.com/FFmpeg/FFmpeg.git "$ffmpeg_commit"
   git -C "$scratch/ffmpeg" checkout -q --detach FETCH_HEAD
@@ -241,7 +256,7 @@ if [[ $direct_android != off ]]; then
   )
   avc_flags=()
   avc_verify=()
-  if [[ $direct_android == low-cpu ]]; then
+  if [[ $direct_android == low-cpu || $direct_android == stack-ui ]]; then
     avc_flags=(-DGA_DIRECT_AVC_LOW_CPU)
     avc_verify=(--direct-avc-low-cpu)
   fi
@@ -342,6 +357,22 @@ if [[ $direct_android != off ]]; then
   "$adb" -s "$serial" push "$scratch/direct-avc" "$guest/direct-avc"
   [[ $("$adb" -s "$serial" shell "sha256sum '$guest/direct-avc'" | cut -d' ' -f1) == $(sha256sum "$scratch/direct-avc" | cut -d' ' -f1) ]]
   "$adb" -s "$serial" shell "chmod 700 '$guest/direct-avc'"
+  if [[ $direct_android == stack-ui ]]; then
+    for name in reference shift-500ms shift-250ms unrelated shift-1000ms shift-1500ms; do
+      fixture="$test_assets/direct-stack/$name.mp4"
+      "$adb" -s "$serial" push "$fixture" "$guest/hd/$name.mp4"
+      [[ $("$adb" -s "$serial" shell "sha256sum '$guest/hd/$name.mp4'" | cut -d' ' -f1) == $(sha256sum "$fixture" | cut -d' ' -f1) ]]
+    done
+    "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+    flow='com.local.listentomusic.playback.CloudDirectAvcStackTest#quickReviewAndApplyInMainActivity'
+    if ! run_test direct-avc-stack-ui 'OK (1 test)' -e class "$flow"; then
+      "$adb" -s "$serial" logcat -d -s 'GA-DirectAvcStack:I' 'GA-StackPictureDecode:I' 'GreaterArtSurface:D' 'AndroidRuntime:E' | tail -n 120
+      exit 6
+    fi
+    "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' | tee "$scratch/direct-stack.log"
+    python3 -B "$kit/make_fixtures.py" --verify-direct-avc-stack "$scratch/direct-stack.log"
+    exit 0
+  fi
   for name in reference shift-500ms shift-250ms unrelated shift-1000ms shift-1500ms edited-offsets; do
     "$adb" -s "$serial" push "$test_assets/hd/$name.mp4" "$guest/hd/$name.mp4"
   done

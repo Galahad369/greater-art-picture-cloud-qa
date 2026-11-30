@@ -466,6 +466,24 @@ public final class CloudPictureReviewFreshnessTest {
         out.write(section("PATCH"))
 
 
+def verified_stack_remux(original, output, count):
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-n", "-i", str(original),
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest",
+        "-movflags", "+faststart", str(output),
+    ], check=True, timeout=80)
+    check_video(output, count, HD)
+    packet_receipt = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
+                      "-show_data_hash", "sha256", "-show_entries", "packet=pts_time,dts_time,duration_time,data_hash",
+                      "-of", "csv=p=0"]
+    a = subprocess.check_output([*packet_receipt, str(original)], timeout=15)
+    b = subprocess.check_output([*packet_receipt, str(output)], timeout=15)
+    if a != b or len(a.splitlines()) != count:
+        raise ValueError("Adding silent audio changed a coded picture or timestamp")
+    print(f"STACK_FLOW_VIDEO_PAYLOADS=IDENTICAL file={original.name} frames={count}")
+
+
 def prepare_stack_flow(directory, user_wider=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("Stack fixtures are restricted to the disposable GitHub runner")
@@ -505,21 +523,7 @@ import kotlinx.coroutines.withContext
     output = assets / "stack-flow"
     output.mkdir()
     for name, count in (("reference.mp4", 1728), ("shift-500ms.mp4", 1740)):
-        original, companion = assets / "hd" / name, output / name
-        subprocess.run([
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-n", "-i", str(original),
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest",
-            "-movflags", "+faststart", str(companion),
-        ], check=True, timeout=80)
-        check_video(companion, count, HD)
-        hashes = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
-                  "-show_data_hash", "sha256", "-show_entries", "packet=data_hash", "-of", "csv=p=0"]
-        a = subprocess.check_output([*hashes, str(original)], timeout=15)
-        b = subprocess.check_output([*hashes, str(companion)], timeout=15)
-        if a != b or len(a.splitlines()) != count:
-            raise ValueError("Adding the silent audio fixture changed video picture packets")
-        print(f"STACK_FLOW_VIDEO_PAYLOADS=IDENTICAL file={name} frames={count}")
+        verified_stack_remux(assets / "hd" / name, output / name, count)
 
 
 def verify_stack_flow_receipt(path, phase):
@@ -1632,7 +1636,42 @@ def direct_avc_android_source(kit, source):
                           'private fun allSixUseTheSameEvidenceBudgetAndMatcher').replace('println("DIRECT_AVC_', 'emit("DIRECT_AVC_')
 
 
-def prepare_direct_avc(scratch, android=False):
+def direct_stack_sources(kit, decoder, service, reader):
+    def require_replace(source, anchor, replacement):
+        if source.count(anchor) != 1:
+            raise ValueError("Direct Stack probe must match the pinned app or P38 reader")
+        return source.replace(anchor, replacement, 1)
+
+    decoder = require_replace(
+        decoder,
+        "                        StackPictureReadResult.Ready(decode(file, search, reference, allowLocalAvc))",
+        """                        val supplied = if (search == StackPictureSearch.QUICK)
+                            CloudDirectStackProbe.read?.invoke(file, reference) else null
+                        StackPictureReadResult.Ready(supplied ?: decode(file, search, reference, allowLocalAvc))""",
+    )
+    decoder += """
+// Test-only seam in the disposable debug checkout; null keeps the pinned reader.
+internal object CloudDirectStackProbe {
+    @Volatile var read: (suspend (MediaFile, List<StackPictureWindow>?) -> StackPictureSamples?)? = null
+    @Volatile var primary: androidx.media3.exoplayer.ExoPlayer? = null
+}
+"""
+    service = require_replace(service, '        player.installVideoDiagnostics("PRIMARY")',
+                              '        player.installVideoDiagnostics("PRIMARY")\n        CloudDirectStackProbe.primary = player')
+    service = require_replace(service, "        mediaSession.release()\n        player.release()",
+                              "        mediaSession.release()\n        if (CloudDirectStackProbe.primary === player) CloudDirectStackProbe.primary = null\n        player.release()")
+    for declaration in ("data class Read(", "fun read(name: String", "fun selectedHash("):
+        reader = require_replace(reader, f"    private {declaration}", f"    internal {declaration}")
+    return decoder, service, reader, direct_avc_payload(kit, "STACK_TEST")
+
+
+DIRECT_STACK_FIXTURES = {
+    "reference.mp4": 1728, "shift-500ms.mp4": 1740, "shift-250ms.mp4": 1734,
+    "unrelated.mp4": 1728, "shift-1000ms.mp4": 1752, "shift-1500ms.mp4": 1764,
+}
+
+
+def prepare_direct_avc(scratch, android=False, stack=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("The direct AVC probe is for the disposable hosted runner")
     if not scratch.resolve().is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve()):
@@ -1644,6 +1683,27 @@ def prepare_direct_avc(scratch, android=False):
     source = direct_avc_payload(kit, "JVM")
     if android:
         source = direct_avc_android_source(kit, source)
+    if stack:
+        decoder = project / "app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt"
+        service = decoder.with_name("PlaybackService.kt")
+        decoder_source, service_source, source, test = direct_stack_sources(
+            kit, decoder.read_text(encoding="utf-8"), service.read_text(encoding="utf-8"), source)
+        decoder.write_text(decoder_source, encoding="utf-8")
+        service.write_text(service_source, encoding="utf-8")
+        with (tests / "CloudDirectAvcStackTest.kt").open("x", encoding="utf-8") as output:
+            output.write(test)
+        for path, label in ((scratch / "picture-review-guard.patch", "REVIEW_PATCH"),
+                            (scratch / "picture-live-transport.patch", "STACK_FLOW_PATCH")):
+            begin, end = f"/* GA_{label}_BEGIN\n", f"\nGA_{label}_END */"
+            if kit.count(begin) != 1 or kit.count(end) != 1:
+                raise ValueError(f"Missing or duplicate Stack patch: {label}")
+            with path.open("x", encoding="utf-8") as output:
+                output.write(kit.split(begin, 1)[1].split(end, 1)[0] + "\n")
+        assets = project / "app/src/androidTest/assets/ga-cloud-picture"
+        output = assets / "direct-stack"
+        output.mkdir()
+        for filename, count in DIRECT_STACK_FIXTURES.items():
+            verified_stack_remux(assets / "hd" / filename, output / filename, count)
     name = "CloudDirectAvcAndroidTest.kt" if android else "CloudDirectAvcTest.kt"
     for path, body in [(scratch / "direct_avc.c", DIRECT_AVC_SOURCE),
                        (tests / name, source)]:
@@ -1696,17 +1756,20 @@ def direct_avc_receipt(output):
     return row
 
 
-def verify_direct_avc_android(log, baseline=False, low_cpu=False):
-    output = log.read_text(encoding="utf-8")
-    row = direct_avc_receipt(output)
-    if low_cpu and row["evidence"].split(",") != [
+P38_STACK_HASHES = (
         "56bea6122f9edaf50972a9a13a3a294c3aa4537c34b10c5e5764d8db07e9fd5f",
         "17edfc5687ec9dc61e3ca462d725596d4cf48a50df79dd08dfcd3fd80a7f0021",
         "171cdb3bfdf547adb9241618724b004340ca01cefbee4150cd94217baa7dbdaa",
         "04633b0a9c7980de64ca3dca435063e7efe07e573586861a052aca0028d4dc49",
         "6dd6701d478d9f8910334fb177df8a8dbf73206260142cdfe32cd38d3607cb8c",
         "c7105239d83afad7225bc2d664f4e16e4bd413fc920e38d518f8a4e7da7c77bc",
-    ]:
+)
+
+
+def verify_direct_avc_android(log, baseline=False, low_cpu=False):
+    output = log.read_text(encoding="utf-8")
+    row = direct_avc_receipt(output)
+    if low_cpu and tuple(row["evidence"].split(",")) != P38_STACK_HASHES:
         raise ValueError("Low CPU Quick did not keep the same evidence on all six clips")
     def records(tag):
         return [dict(token.split("=", 1) for token in line[len(tag):].split())
@@ -1742,6 +1805,56 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
                    all(steady_surface_playback(base, phase) for phase in ("idle", "scan")))
         print(f"DIRECT_AVC_ANDROID_BASELINE analysisMs={base['analysisMs']} timeout={base['timeout']} "
               f"progress={base['progress']} rawOutputs={base['rawOutputs']} matchedPair={str(pair_ok).lower()}")
+
+
+def verify_direct_stack(log):
+    lines = log.read_text(encoding="utf-8").splitlines()
+    def receipt(label):
+        records = [dict(token.split("=", 1) for token in line.split()[1:])
+                   for line in lines if line.startswith(label + " ")]
+        if len(records) != 1:
+            raise ValueError(f"Missing or duplicate Stack UI stage: {label}")
+        return records[0]
+
+    result, scan, video, post = (receipt("STACK_AVC_" + label)
+                                 for label in ("RECEIPT", "SCAN", "VIDEO", "POST"))
+    expected = {
+        "view": "MainActivity", "notesScope": "generated", "owner": "BACKGROUND", "source": "1920x1080",
+        "voices": "6", "beforeUnmatchedUs": "125000", "packets": "5004", "outputs": "5004", "scored": "4896",
+        "proposedUs": "500000,250000,null,1000000,1500000",
+        "appliedUs": "null,500000,250000,125000,1000000,1500000",
+        "evidence": ",".join(P38_STACK_HASHES),
+    }
+    if any(result.get(key) != value for key, value in expected.items()):
+        raise ValueError("Full six-clip parity, real video, Review, or Apply behavior is missing")
+    scanned = int(scan["scanMs"])
+    if (scan["timeout"] != "false" or scan["completed"] != "5" or scan["failures"] != "-" or
+            int(result["scannedMs"]) != scanned or
+            not 0 < scanned <= int(result["tapToReviewMs"]) <= 45_000 or
+            not 0 < int(result["nativeNs"]) <= scanned * 1_000_000 or
+            not 0 <= int(video["scanMs"]) - scanned <= 1_000):
+        raise ValueError("Not all six completed Quick and returned to Review inside the original cap")
+    for phase, values in (("idle", video), ("scan", video), ("post", post)):
+        if (any(int(values[phase + key]) <= 0 for key in ("Ms", "Position", "Rendered", "Ui"))
+                or any(int(values[phase + key]) < 0 for key in ("Dropped", "Missed", "Missing", "Buffer", "Gaps"))
+                or int(values[phase + "Missed"]) > int(values[phase + "Ui"])
+                or int(values[phase + "Pause"]) < 0):
+            raise ValueError(f"Invalid actual Stack playback measurement: {phase}")
+    video_ok = all(steady_surface_playback(values, phase) and values[phase + "Pause"] == "0"
+                   for phase, values in (("idle", video), ("scan", video), ("post", post)))
+    recovery = int(result["applyToMotionMs"])
+    if (not 0 < recovery <= 10_000 or not 0 <= int(post["applyMs"]) - recovery <= 1_000 or
+            int(post["applyRendered"]) < 0 or int(post["applyPause"]) < 0):
+        raise ValueError("Missing actual Apply recovery evidence")
+    # Production uses a bounded group start gate. Keep the resync interval
+    # separate from uninterrupted scan and settled playback.
+    apply_ok = recovery <= 3_000 and int(post["applyPause"]) <= 1 and int(post["applyPosition"]) >= -120
+    ui_rates = {phase: int(values[phase + "Missed"]) / int(values[phase + "Ui"])
+                for phase, values in (("idle", video), ("scan", video), ("post", post))}
+    ui_ok = all(ui_rates[phase] <= ui_rates["idle"] + .10 for phase in ("scan", "post"))
+    print(f"STACK_AVC_UI_SCREEN accuracy=true video={str(video_ok).lower()} "
+          f"apply={str(apply_ok).lower()} ui={str(ui_ok).lower()} "
+          + " ".join(f"{phase}MissedPct={rate * 100:.2f}" for phase, rate in ui_rates.items()))
 
 
 def verify_review_receipt(path, phase):
@@ -1801,6 +1914,8 @@ def main():
     parser.add_argument("--verify-direct-avc", action="store_true", help="Verify the hosted native decode and matcher receipts")
     parser.add_argument("--prepare-direct-avc-android", action="store_true", help="Stage the synthetic hosted Android decoder probe")
     parser.add_argument("--verify-direct-avc-android", choices=["candidate", "pair"], help="Check Android Quick and native playback receipts")
+    parser.add_argument("--prepare-direct-avc-stack", action="store_true", help="Stage the P38 reader for the actual hosted Stack screen")
+    parser.add_argument("--verify-direct-avc-stack", action="store_true", help="Require exact Quick, Review, Apply and production playback evidence")
     parser.add_argument("--direct-avc-low-cpu", action="store_true", help="Require all six P37 evidence hashes")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
@@ -1837,6 +1952,12 @@ def main():
         return
     if args.prepare_direct_avc_android:
         prepare_direct_avc(args.directory, android=True)
+        return
+    if args.prepare_direct_avc_stack:
+        prepare_direct_avc(args.directory, android=True, stack=True)
+        return
+    if args.verify_direct_avc_stack:
+        verify_direct_stack(args.directory)
         return
     if args.verify_direct_avc_android:
         verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair",

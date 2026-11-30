@@ -2411,3 +2411,367 @@ GA_DIRECT_AVC_ANDROID_PLAYBACK_END */
     }
 
 GA_DIRECT_AVC_ANDROID_READER_END */
+
+/* GA_DIRECT_AVC_STACK_TEST_BEGIN
+package com.local.listentomusic.playback
+
+import android.content.ContentValues
+import android.content.Intent
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Log
+import android.view.FrameMetrics
+import android.view.Window
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import com.local.listentomusic.MainActivity
+import com.local.listentomusic.data.AppBackgroundMode
+import com.local.listentomusic.data.AppLanguage
+import com.local.listentomusic.data.AppPreferences
+import com.local.listentomusic.data.BackgroundScaleMode
+import com.local.listentomusic.data.FloatingWindowMode
+import com.local.listentomusic.model.MediaFile
+import com.local.listentomusic.model.MediaKind
+import com.local.listentomusic.ui.components.VideoSurfaceOwner
+import java.security.MessageDigest
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.runBlocking
+import org.junit.Rule
+import org.junit.Test
+
+@androidx.annotation.OptIn(UnstableApi::class)
+class CloudDirectAvcStackTest {
+    @get:Rule val compose = createEmptyComposeRule()
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+    private val owned = mutableListOf<Uri>()
+    private val tag = "GA-DirectAvcStack"
+
+    @Test fun quickReviewAndApplyInMainActivity() {
+        check(InstrumentationRegistry.getArguments().getString("gaCloudPicture") == "generated-only" &&
+            Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64" && Build.VERSION.SDK_INT == 36)
+        val prefs = AppPreferences(context)
+        val previous = runBlocking {
+            val saved = prefs.current()
+            prefs.setAppLanguage(AppLanguage.ENGLISH)
+            prefs.setBackgroundMode(AppBackgroundMode.CURRENT_VIDEO)
+            prefs.setBackgroundScaleMode(BackgroundScaleMode.CROP)
+            prefs.setResumePlayback(false)
+            prefs.setAutoPictureInPicture(false)
+            prefs.setFloatingWindowMode(FloatingWindowMode.NONE)
+            saved
+        }
+        try {
+            val specs = listOf("reference" to 72_000L, "shift-500ms" to 72_500L, "shift-250ms" to 72_250L,
+                "unrelated" to 72_000L, "shift-1000ms" to 73_000L, "shift-1500ms" to 73_500L)
+            val files = specs.map { (name, ms) -> fixture("$name.mp4", ms) }
+            val primary = files.first()
+            val companions = files.drop(1)
+            val unmatched = files[3]
+            val expected = listOf(500_000.0, 250_000.0, null, 1_000_000.0, 1_500_000.0)
+            val applied = listOf(null, 500_000.0, 250_000.0, 125_000.0, 1_000_000.0, 1_500_000.0)
+            fun offsets() = StackPlayback.state.value.slots.map { it.alignmentOffsetUs }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                dismissOptionalNotificationPrompt()
+                compose.onNodeWithContentDescription("Stack").assertIsDisplayed().performClick()
+                lateinit var window: Window
+                scenario.onActivity { window = it.window }
+                await("MainActivity connected to the real PlaybackService") {
+                    CloudDirectStackProbe.primary != null && StackPlayback.startCommand != null
+                }
+                val player = requireNotNull(CloudDirectStackProbe.primary)
+                onMain {
+                    check(StackPlayback.start(files))
+                    StackPlayback.setLoop(true)
+                }
+                fun playingAll() = onMain {
+                    val state = StackPlayback.state.value
+                    state.runningTracks == 6 && state.slots.none { it.error != null } &&
+                        state.primaryPath == primary.path && !state.synchronizing &&
+                        player.isPlaying && player.currentMediaItem?.mediaId == primary.path &&
+                        VideoSurfaceOwner.state.value.owner == "BACKGROUND" && VideoSurfaceOwner.state.value.firstFrame
+                }
+                await("All six playing on MainActivity's existing video background", 20_000) { playingAll() }
+                // An unrelated clip must keep an existing, nonzero offset after Apply.
+                onMain { StackPlayback.setOffsets(mapOf(unmatched.path to 125L)) }
+                await("Fixture offset applied and group ready") { offsets()[3] == 125_000.0 && playingAll() }
+                val original = offsets()
+                check(original == listOf(null, null, null, 125_000.0, null, null))
+                val reader = CloudDirectAvcAndroidTest()
+                val deadline = AtomicLong()
+                val reads = mutableListOf<CloudDirectAvcAndroidTest.Read>()
+                val hashes = mutableListOf<String>()
+                CloudDirectStackProbe.read = { file, reference ->
+                    val index = files.indexOfFirst { it.path == file.path && it.sourcePath == file.sourcePath }
+                    check(index == reads.size && index in files.indices && file.clipStartMs == 0L && file.clipEndMs == null) {
+                        "Non-fixture or unexpected Stack analysis order"
+                    }
+                    // Same measured video-track duration, verified when importing the bytes.
+                    val durationUs = specs[index].second * 1_000L
+                    val windows = if (reference == null) stackPictureWindows(durationUs, StackPictureSearch.QUICK)
+                        else stackPictureCompanionWindows(reference, durationUs, StackPictureSearch.QUICK)
+                    val input = reader.read("hd/${files[index].name}", windows, deadline.get())
+                    check(input.packets == (if (index == 0) 594 else 882))
+                    check(input.output == input.packets && input.raw == (if (index == 0) 576 else 864))
+                    if (index == 0) {
+                        check(input.packetHash == "fa939a4df5447e05ed289c8559ed3d0063c66a6ee52b3bdf73e9554c236fc858")
+                        check(input.rawHash == "12ac141396adb719a787945a5209478471a5ffb5718f8b832adb4d7be8e6e8e3")
+                    }
+                    reads += input
+                    hashes += reader.selectedHash(windows, input.frames)
+                    StackPictureSamples(windows, input.frames, setOf("direct-avc-low-cpu"), emptySet())
+                }
+                val stats = StackVideoStats(player, window)
+                stats.attach()
+                try {
+                    val align = compose.onNodeWithText("Align by picture").assertIsDisplayed()
+                    Thread.sleep(500)
+                    val idleStart = stats.snapshot()
+                    Thread.sleep(2_000)
+                    val scanStart = stats.snapshot()
+                    val tap = SystemClock.elapsedRealtime()
+                    deadline.set(System.nanoTime() + 45_000_000_000L)
+                    align.performClick()
+                    await("Picture analysis started", 5_000) { StackAlignmentController.state.value.running }
+                    await("Six-clip Quick result", 47_000) { !StackAlignmentController.state.value.running }
+                    val scanMs = SystemClock.elapsedRealtime() - tap
+                    val scanEnd = stats.snapshot()
+                    val review = StackAlignmentController.state.value
+                    Log.i(tag, "STACK_AVC_SCAN scanMs=$scanMs timeout=${review.quickPictureTimedOut} " +
+                        "completed=${review.completed} failures=${review.pictureFailures.values.joinToString(",").ifEmpty { "-" }}")
+                    Log.i(tag, "STACK_AVC_VIDEO idlePause=${scanStart.pauses - idleStart.pauses} " +
+                        "scanPause=${scanEnd.pauses - scanStart.pauses} " +
+                        scanStart.counts.reportSince(idleStart.counts, "idle") + " " +
+                        scanEnd.counts.reportSince(scanStart.counts, "scan"))
+                    check(scanMs in 1..45_000 && !review.failed && !review.quickPictureTimedOut &&
+                        review.completed == 5 && review.matched == 4 && review.pictureFailures.isEmpty())
+                    check(review.belongsTo(StackPlayback.state.value) && offsets() == original)
+                    val proposed = companions.map { review.proposal[it.path]?.offsetUs }
+                    check(proposed == expected && review.proposal.values.all { it.timeScale == 1.0 }) {
+                        "Unexpected real Stack proposal: $proposed"
+                    }
+                    compose.waitUntil(timeoutMillis = 5_000) {
+                        compose.onAllNodesWithText("Review offsets").fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
+                    }
+                    val reviewMs = SystemClock.elapsedRealtime() - tap
+                    compose.onNodeWithText("Review offsets").performClick()
+                    compose.onNodeWithTag("STACK_ALIGNMENT_STATUS").assertTextContains("Suggested offsets: 4/5")
+                    val reviewList = compose.onNodeWithTag("STACK_ALIGNMENT_REVIEW_LIST")
+                    for ((file, value) in companions.zip(expected)) {
+                        val timingTag = "STACK_ALIGNMENT_TIMING_${file.path}"
+                        reviewList.performScrollToNode(hasTestTag(timingTag))
+                        val timing = compose.onNodeWithTag(timingTag).assertIsDisplayed()
+                        if (value == null) {
+                            timing.assertTextContains("Offset (ms): +125")
+                            compose.onNodeWithTag("STACK_ALIGNMENT_REASON_${file.path}")
+                                .assertTextContains("Kept unchanged · Could not establish one consistent picture offset.")
+                        } else timing.assertTextContains("Current → proposed: +0 → +${(value / 1_000).toInt()} ms")
+                    }
+                    check(offsets() == original && playingAll())
+                    val apply = compose.onNodeWithTag("STACK_ALIGNMENT_APPLY").assertTextContains("Apply timing (4)")
+                    val applyStart = stats.snapshot()
+                    val applyAt = SystemClock.elapsedRealtime()
+                    apply.performClick()
+                    await("Apply completed and all six voices and video resumed", 10_000) {
+                        StackAlignmentController.state.value.applied && playingAll() && stats.lastVideoMs.get() > applyAt
+                    }
+                    val resumeMs = SystemClock.elapsedRealtime() - applyAt
+                    val applyEnd = stats.snapshot()
+                    check(offsets() == applied && StackPlayback.state.value.slots.all { it.alignmentScale == 1.0 })
+                    compose.onNodeWithText("Timing applied: 4/5", substring = true).assertIsDisplayed()
+                    compose.onNodeWithText("Align by picture").assertIsDisplayed()
+                    val postStart = stats.snapshot()
+                    Thread.sleep(2_000)
+                    val postEnd = stats.snapshot()
+                    check(playingAll() && offsets() == applied)
+                    Log.i(tag, "STACK_AVC_POST applyPause=${applyEnd.pauses - applyStart.pauses} " +
+                        "postPause=${postEnd.pauses - postStart.pauses} " +
+                        applyEnd.counts.reportSince(applyStart.counts, "apply") + " " +
+                        postEnd.counts.reportSince(postStart.counts, "post"))
+                    Log.i(tag, "STACK_AVC_RECEIPT pid=${Process.myPid()} source=1920x1080 notesScope=generated " +
+                        "view=MainActivity owner=BACKGROUND voices=6 beforeUnmatchedUs=125000 " +
+                        "scannedMs=$scanMs tapToReviewMs=$reviewMs applyToMotionMs=$resumeMs " +
+                        "packets=${reads.sumOf { it.packets }} outputs=${reads.sumOf { it.output }} " +
+                        "scored=${reads.sumOf { it.frames.size }} nativeNs=${reads.sumOf { it.nativeNs }} " +
+                        "seekNs=${reads.sumOf { it.seekNs }} decodeNs=${reads.sumOf { it.decodeNs }} " +
+                        "lumaNs=${reads.sumOf { it.lumaNs }} " +
+                        "proposedUs=${proposed.us()} appliedUs=${offsets().us()} evidence=${hashes.joinToString(",")}")
+                } finally {
+                    stats.close()
+                }
+            }
+        } finally {
+            CloudDirectStackProbe.read = null
+            onMain { StackAlignmentController.cancel(); StackPlayback.stop() }
+            context.stopService(Intent(context, PlaybackService::class.java))
+            for (uri in owned) check(context.contentResolver.delete(uri, null, null) == 1)
+            runBlocking {
+                prefs.setAppLanguage(previous.appLanguage)
+                prefs.setBackgroundMode(previous.backgroundMode)
+                prefs.setBackgroundScaleMode(previous.backgroundScaleMode)
+                prefs.setResumePlayback(previous.resumePlayback)
+                prefs.setAutoPictureInPicture(previous.autoPictureInPicture)
+                prefs.setFloatingWindowMode(previous.floatingWindowMode)
+            }
+        }
+    }
+
+    private fun fixture(name: String, durationMs: Long): MediaFile {
+        val resolver = context.contentResolver
+        val uri = requireNotNull(resolver.insert(
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+            ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "ga-direct-stack-$name")
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/GaCloudDirectStack")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            },
+        ))
+        owned += uri
+        val wanted = MessageDigest.getInstance("SHA-256")
+        val size = instrumentation.context.assets.open("ga-cloud-picture/direct-stack/$name").use { file ->
+            java.security.DigestInputStream(file, wanted).use { input ->
+                requireNotNull(resolver.openOutputStream(uri)).use { output -> input.copyTo(output) }
+            }
+        }
+        val published = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+        check(size > 0 && resolver.update(uri, published, null, null) == 1)
+        val found = MessageDigest.getInstance("SHA-256")
+        requireNotNull(resolver.openInputStream(uri)).use { input ->
+            val chunk = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(chunk)
+                if (count < 0) break
+                found.update(chunk, 0, count)
+            }
+        }
+        check(found.digest().contentEquals(wanted.digest())) { "Stack source differs from the generated analysis asset" }
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(context, uri, null)
+            val format = (0 until extractor.trackCount).map(extractor::getTrackFormat)
+                .single { it.getString(MediaFormat.KEY_MIME) == "video/avc" }
+            check(format.getInteger(MediaFormat.KEY_WIDTH) == 1920 && format.getInteger(MediaFormat.KEY_HEIGHT) == 1080 &&
+                format.getLong(MediaFormat.KEY_DURATION) == durationMs * 1_000)
+        } finally { extractor.release() }
+        return MediaFile(uri.toString(), name, durationMs, size, System.currentTimeMillis(), MediaKind.VIDEO)
+    }
+
+    private fun dismissOptionalNotificationPrompt() {
+        val limit = SystemClock.elapsedRealtime() + 3_000L
+        while (SystemClock.elapsedRealtime() < limit) {
+            val root = instrumentation.uiAutomation.rootInActiveWindow
+            if (root?.packageName?.toString() in setOf("com.android.permissioncontroller", "com.google.android.permissioncontroller") &&
+                root?.findAccessibilityNodeInfosByViewId("com.android.permissioncontroller:id/permission_deny_button")
+                    ?.firstOrNull()?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return
+            Thread.sleep(50)
+        }
+    }
+
+    private fun List<Double?>.us() = joinToString(",") { it?.toLong().toString() }
+
+    private fun <T> onMain(block: () -> T): T {
+        val task = FutureTask(block)
+        instrumentation.runOnMainSync(task)
+        return task.get(5, TimeUnit.SECONDS)
+    }
+
+    private fun await(label: String, timeout: Long = 15_000, ready: () -> Boolean) {
+        val limit = SystemClock.elapsedRealtime() + timeout
+        while (!ready()) {
+            check(SystemClock.elapsedRealtime() < limit) { "Timed out: $label" }
+            Thread.sleep(25)
+        }
+    }
+
+    private data class Sample(val counts: CloudPictureProbeTest.Counts, val pauses: Int)
+
+    private inner class StackVideoStats(private val player: ExoPlayer, private val window: Window) {
+        private val worker = HandlerThread("ga-stack-frame-metrics").apply { start() }
+        private val metricsLock = Any()
+        private var ui = 0
+        private var late = 0
+        private var missing = 0
+        private var buffering = 0
+        private var pauses = 0
+        private var failed = false
+        val lastVideoMs = AtomicLong()
+        private val gaps = AtomicInteger()
+        private val frames = VideoFrameMetadataListener { _, _, _, _ ->
+            val now = SystemClock.elapsedRealtime()
+            val last = lastVideoMs.getAndSet(now)
+            if (last != 0L && now - last > 250L) gaps.incrementAndGet()
+        }
+        private val timing = Window.OnFrameMetricsAvailableListener { _, frame, missedReports ->
+            val limit = frame.getMetric(FrameMetrics.DEADLINE)
+            val total = frame.getMetric(FrameMetrics.TOTAL_DURATION)
+            synchronized(metricsLock) {
+                missing += missedReports
+                if (limit > 0 && total >= 0 && frame.getMetric(FrameMetrics.FIRST_DRAW_FRAME) == 0L) {
+                    ui++
+                    if (total >= limit) late++
+                }
+            }
+        }
+        private val state = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_BUFFERING) buffering++
+            }
+            override fun onIsPlayingChanged(isPlaying: Boolean) { if (!isPlaying) pauses++ }
+            override fun onPlayerError(error: PlaybackException) { failed = true }
+        }
+        fun attach() = onMain {
+            window.addOnFrameMetricsAvailableListener(timing, Handler(worker.looper))
+            player.addVideoFrameMetadataListener(frames)
+            player.addListener(state)
+        }
+        fun snapshot() = onMain {
+            val format = requireNotNull(player.videoFormat)
+            check(!failed && format.width == 1920 && format.height == 1080 &&
+                VideoSurfaceOwner.state.value.owner == "BACKGROUND")
+            val counters = requireNotNull(player.videoDecoderCounters)
+            counters.ensureUpdated()
+            synchronized(metricsLock) {
+                Sample(CloudPictureProbeTest.Counts(SystemClock.elapsedRealtime(), player.currentPosition,
+                    counters.renderedOutputBufferCount, counters.droppedBufferCount, ui, late, missing, buffering, gaps.get()), pauses)
+            }
+        }
+        fun close() {
+            try {
+                onMain {
+                    player.removeListener(state)
+                    player.removeVideoFrameMetadataListener(frames)
+                    window.removeOnFrameMetricsAvailableListener(timing)
+                }
+            } finally { worker.quitSafely() }
+        }
+    }
+}
+GA_DIRECT_AVC_STACK_TEST_END */
