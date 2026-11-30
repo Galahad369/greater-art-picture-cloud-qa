@@ -146,9 +146,17 @@ done
 run_test() {
   local label="$1" success="$2"
   shift 2
+  printf 'INSTRUMENTATION_BEGIN label=%s\n' "$label"
   timeout 240s "$adb" -s "$serial" shell am instrument -w -e gaCloudPicture generated-only \
-    "$@" "$component" | tr -d '\r' | tee "$scratch/instrumentation-$label.log" || return $?
-  grep -Fxq "$success" "$scratch/instrumentation-$label.log"
+    "$@" "$component" | tr -d '\r' | tee "$scratch/instrumentation-$label.log" || {
+      local status=$?
+      printf 'INSTRUMENTATION_ABORT label=%s exit=%s\n' "$label" "$status" >&2
+      return "$status"
+    }
+  grep -Fxq "$success" "$scratch/instrumentation-$label.log" || {
+    printf 'INSTRUMENTATION_ABORT label=%s no_junit_success=true\n' "$label" >&2
+    return 1
+  }
 }
 run_test smoke 'OK (2 tests)' -e class \
   "$probe#quickFindsKnownOffsetAndRejectsUnrelated,$probe#widerFindsKnownOffsetOutsideQuick"
@@ -191,7 +199,7 @@ if (( ${#route_cases[@]} )); then
         "$adb" -s "$serial" shell am force-stop com.local.listentomusic
         if ! run_test "$route_case-$pair-$route" 'OK (1 test)' -e class "$probe#decoderRouteProbe" \
           -e gaRoutePair "$pair" -e gaDecoderRoute "$route" -e gaRouteCase "$route_case"; then
-          "$adb" -s "$serial" logcat -d -s 'GA-CloudRouteBench:I' 'GA-StackPictureDecode:I'
+          "$adb" -s "$serial" logcat -d -s 'GA-CloudRouteBench:I' 'GA-CloudCleanup:I' 'GA-StackPictureDecode:I'
           exit 6
         fi
       done

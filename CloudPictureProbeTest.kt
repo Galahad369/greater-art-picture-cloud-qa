@@ -172,7 +172,7 @@ class CloudPictureProbeTest {
         val referenceMs = if (prepared == null) 0L else SystemClock.elapsedRealtime() - prepareStart
         val referenceEvidence = prepared?.first?.let { fingerprint(it, includeCodecs = false) } ?: "-"
         val playback = PlaybackProbe(fixture("hd/playback.mp4", 72_000))
-        try {
+        val outcome = try {
             playback.start()
             delay(500)
             val idleStart = playback.snapshot()
@@ -203,17 +203,19 @@ class CloudPictureProbeTest {
             val evidence = samples?.let { fingerprint(it, includeCodecs = false) } ?: "-"
             // Report a timeout for the comparator to reject, not as a match
             // or reason to skip the other arm of the first pair.
-            Log.i("GA-CloudRouteBench",
-                "pair=$pair route=$route case=$case pid=${Process.myPid()} analysisMs=$elapsed timeout=${read == null} " +
+            Log.i("GA-CloudRouteBench", "measured pair=$pair route=$route case=$case analysisMs=$elapsed")
+            "pair=$pair route=$route case=$case pid=${Process.myPid()} analysisMs=$elapsed timeout=${read == null} " +
                     "referenceMs=$referenceMs scoreMs=$scoreMs offsetUs=$offsetUs referenceEvidence=$referenceEvidence " +
                     "failure=${(read as? StackPictureReadResult.Failed)?.reason ?: "-"} " +
                     "codec=$codecs fallbacks=${samples?.fallbackWindows?.size ?: -1} " +
                     "windows=${samples?.windows?.size ?: 0} separate=$separate " +
                     "retained=${samples?.frames?.size ?: 0} evidence=$evidence " +
-                    idleEnd.reportSince(idleStart, "idle") + " " + after.reportSince(idleEnd, "scan"))
+                    idleEnd.reportSince(idleStart, "idle") + " " + after.reportSince(idleEnd, "scan")
         } finally {
             playback.close()
         }
+        // A measurement followed by a teardown hang is not a completed trial.
+        Log.i("GA-CloudRouteBench", outcome)
     }
 
     private suspend fun benchmarkWorkers(pair: Int, workers: Int, load: String, playback: PlaybackProbe?) {
@@ -314,6 +316,7 @@ class CloudPictureProbeTest {
     /** A separate native video and moving widget, not the actual Stack UI. */
     private class PlaybackProbe(private val file: MediaFile) {
         private val observer = HandlerThread("ga-frame-observer").apply { start() }
+        @Volatile private var drawMarker = true
         private val firstFrame = CompletableDeferred<Unit>()
         private val metricsLock = Any()
         private var ui = 0
@@ -348,7 +351,7 @@ class CloudPictureProbeTest {
                 val marker = object : View(activity) {
                     override fun onDraw(canvas: Canvas) {
                         canvas.drawColor(if (SystemClock.uptimeMillis() % 1_000 < 500) Color.CYAN else Color.MAGENTA)
-                        postInvalidateOnAnimation()
+                        if (drawMarker) postInvalidateOnAnimation()
                     }
                 }
                 activity.window.addOnFrameMetricsAvailableListener(frameListener, Handler(observer.looper))
@@ -395,14 +398,22 @@ class CloudPictureProbeTest {
         }
 
         fun close() {
+            // Stop the synthetic invalidation before waiting for main-thread
+            // teardown. Run this only after the last measurement.
+            drawMarker = false
+            Log.i("GA-CloudCleanup", "teardown requested")
             try {
                 host?.use { scenario ->
                     scenario.onActivity { activity ->
+                        Log.i("GA-CloudCleanup", "detach surface and release player")
                         activity.window.removeOnFrameMetricsAvailableListener(frameListener)
                         view?.player = null
                         player?.release()
+                        Log.i("GA-CloudCleanup", "player released")
                     }
+                    Log.i("GA-CloudCleanup", "close test activity")
                 }
+                Log.i("GA-CloudCleanup", "teardown finished")
             } finally {
                 observer.quitSafely()
             }
