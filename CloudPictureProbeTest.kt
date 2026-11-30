@@ -2431,6 +2431,7 @@ import android.util.Log
 import android.view.FrameMetrics
 import android.view.Window
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -2441,6 +2442,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.lifecycle.ViewModelProvider
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -2448,6 +2450,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.local.listentomusic.MainActivity
+import com.local.listentomusic.MainViewModel
 import com.local.listentomusic.data.AppBackgroundMode
 import com.local.listentomusic.data.AppLanguage
 import com.local.listentomusic.data.AppPreferences
@@ -2499,7 +2502,11 @@ class CloudDirectAvcStackTest {
             fun offsets() = StackPlayback.state.value.slots.map { it.alignmentOffsetUs }
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 lateinit var window: Window
-                scenario.onActivity { window = it.window }
+                lateinit var app: MainViewModel
+                scenario.onActivity {
+                    window = it.window
+                    app = ViewModelProvider(it)[MainViewModel::class.java]
+                }
                 check(context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
                     android.content.pm.PackageManager.PERMISSION_DENIED)
                 val power = context.getSystemService(android.os.PowerManager::class.java)
@@ -2519,10 +2526,19 @@ class CloudDirectAvcStackTest {
                     throw failure
                 }
                 Log.i(tag, "STACK_AVC_FOREGROUND confirmed=true notification=denied")
-                compose.onNodeWithContentDescription("Stack").assertIsDisplayed().performClick()
-                await("MainActivity connected to the real PlaybackService") {
-                    CloudDirectStackProbe.primary != null && StackPlayback.startCommand != null
+                val tab = compose.onNodeWithContentDescription("Stack").assertIsDisplayed()
+                tab.performClick()
+                // The pager uses a Compose animation. Do not freeze it with a
+                // wall-clock-only wait while it still reserves Library's surface.
+                val emptyStack = "0 / ${StackPlayback.MAX_TRACKS}"
+                compose.waitUntil(timeoutMillis = 12_000) {
+                    compose.onAllNodesWithText(emptyStack).fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1 &&
+                        CloudDirectStackProbe.primary != null && StackPlayback.startCommand != null &&
+                        app.settings.value.backgroundMode == AppBackgroundMode.CURRENT_VIDEO
                 }
+                tab.assertIsSelected()
+                compose.onNodeWithText(emptyStack).assertIsDisplayed()
+                Log.i(tag, "STACK_AVC_TAB selected=true backgroundMode=${app.settings.value.backgroundMode}")
                 val player = requireNotNull(CloudDirectStackProbe.primary)
                 onMain {
                     check(StackPlayback.start(files))
@@ -2535,7 +2551,21 @@ class CloudDirectAvcStackTest {
                         player.isPlaying && player.currentMediaItem?.mediaId == primary.path &&
                         VideoSurfaceOwner.state.value.owner == "BACKGROUND" && VideoSurfaceOwner.state.value.firstFrame
                 }
-                await("All six playing on MainActivity's existing video background", 20_000) { playingAll() }
+                try {
+                    compose.waitUntil(timeoutMillis = 20_000) { playingAll() }
+                } catch (failure: Exception) {
+                    onMain {
+                        val session = StackPlayback.state.value
+                        val lease = VideoSurfaceOwner.state.value
+                        Log.i(tag, "STACK_AVC_STARTUP tracks=${session.runningTracks} slots=${session.slots.size} " +
+                            "errors=${session.slots.count { it.error != null }} gated=${session.synchronizing} " +
+                            "ready=${player.playbackState} playing=${player.isPlaying} error=${player.playerError?.errorCodeName} " +
+                            "owner=${lease.owner} expected=${VideoSurfaceOwner.expectedOwner} firstFrame=${lease.firstFrame} " +
+                            "modelStack=${app.playback.value.stackCount} video=${app.playback.value.isVideo} " +
+                            "reserved=${PlayerWindowVisibility.dockSurfaceReserved.value}")
+                    }
+                    throw failure
+                }
                 // An unrelated clip must keep an existing, nonzero offset after Apply.
                 onMain { StackPlayback.setOffsets(mapOf(unmatched.path to 125L)) }
                 await("Fixture offset applied and group ready") { offsets()[3] == 125_000.0 && playingAll() }
