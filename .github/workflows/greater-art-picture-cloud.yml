@@ -23,6 +23,7 @@ on:
           - direct-avc-android-low-cpu
           - direct-avc-stack-ui
           - direct-avc-stack-jank
+          - direct-avc-stack-scan
           - wider-reuse
           - wider-partial
           - wider-user-flow

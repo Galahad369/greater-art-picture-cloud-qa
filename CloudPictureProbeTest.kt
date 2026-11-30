@@ -2459,11 +2459,15 @@ import com.local.listentomusic.data.FloatingWindowMode
 import com.local.listentomusic.model.MediaFile
 import com.local.listentomusic.model.MediaKind
 import com.local.listentomusic.ui.components.VideoSurfaceOwner
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Rule
 import org.junit.Test
@@ -2479,10 +2483,18 @@ class CloudDirectAvcStackTest {
     @Test fun quickReviewAndApplyInMainActivity() {
         check(InstrumentationRegistry.getArguments().getString("gaCloudPicture") == "generated-only" &&
             Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64" && Build.VERSION.SDK_INT == 36)
-        val arm = InstrumentationRegistry.getArguments().getString("gaStackJankArm")
+        val args = InstrumentationRegistry.getArguments()
+        val arm = args.getString("gaStackJankArm")
+        val scanArm = args.getString("gaStackScanArm")
         check(arm == null || arm in setOf("close", "apply"))
-        val settleMs = if (arm == null) 2_000L else 5_000L
+        check(scanArm == null || (arm == null && scanArm in setOf("decode", "replay")))
+        val measureJank = arm != null || scanArm != null
+        val settleMs = if (measureJank) 5_000L else 2_000L
         if (arm != null) Log.i(tag, "STACK_JANK_ARM arm=$arm pid=${Process.myPid()}")
+        if (scanArm != null) Log.i(tag, "STACK_SCAN_ARM arm=$scanArm pid=${Process.myPid()}")
+        val replayFile = context.cacheDir.resolve("ga-direct-avc-scan-control-v1.bin")
+        // Read in a fresh process before the activity and all timed windows.
+        val replay = if (scanArm == "replay") loadReplay(replayFile) else emptyList()
         val prefs = AppPreferences(context)
         val previous = runBlocking {
             val saved = prefs.current()
@@ -2579,6 +2591,8 @@ class CloudDirectAvcStackTest {
                 val deadline = AtomicLong()
                 val reads = mutableListOf<CloudDirectAvcAndroidTest.Read>()
                 val hashes = mutableListOf<String>()
+                val suppliedAt = mutableListOf<Long>()
+                var liveReads = 0
                 CloudDirectStackProbe.read = { file, reference ->
                     val index = files.indexOfFirst { it.path == file.path && it.sourcePath == file.sourcePath }
                     check(index == reads.size && index in files.indices && file.clipStartMs == 0L && file.clipEndMs == null) {
@@ -2588,7 +2602,17 @@ class CloudDirectAvcStackTest {
                     val durationUs = specs[index].second * 1_000L
                     val windows = if (reference == null) stackPictureWindows(durationUs, StackPictureSearch.QUICK)
                         else stackPictureCompanionWindows(reference, durationUs, StackPictureSearch.QUICK)
-                    val input = reader.read("hd/${files[index].name}", windows, deadline.get())
+                    val input = if (scanArm == "replay") {
+                        val saved = replay[index]
+                        val start = System.nanoTime()
+                        // Same scorer input and per-take wait, without running the native reader.
+                        delay((saved.nativeNs + 999_999L) / 1_000_000L)
+                        check(System.nanoTime() < deadline.get())
+                        saved.copy(nativeNs = System.nanoTime() - start)
+                    } else {
+                        liveReads++
+                        reader.read("hd/${files[index].name}", windows, deadline.get())
+                    }
                     check(input.packets == (if (index == 0) 594 else 882))
                     check(input.output == input.packets && input.raw == (if (index == 0) 576 else 864))
                     if (index == 0) {
@@ -2597,9 +2621,10 @@ class CloudDirectAvcStackTest {
                     }
                     reads += input
                     hashes += reader.selectedHash(windows, input.frames)
+                    suppliedAt += (System.nanoTime() - (deadline.get() - 45_000_000_000L)) / 1_000_000L
                     StackPictureSamples(windows, input.frames, setOf("direct-avc-low-cpu"), emptySet())
                 }
-                val stats = StackVideoStats(player, window, arm != null)
+                val stats = StackVideoStats(player, window, measureJank)
                 stats.attach()
                 try {
                     val align = compose.onNodeWithText("Align by picture").assertIsDisplayed()
@@ -2679,7 +2704,7 @@ class CloudDirectAvcStackTest {
                         "seekNs=${reads.sumOf { it.seekNs }} decodeNs=${reads.sumOf { it.decodeNs }} " +
                         "lumaNs=${reads.sumOf { it.lumaNs }} " +
                         "proposedUs=${proposed.us()} appliedUs=${offsets().us()} evidence=${hashes.joinToString(",")}")
-                    if (arm != null) {
+                    if (measureJank) {
                         Thread.sleep(settleMs)
                         val settledEnd = stats.snapshot()
                         check(playingAll() && offsets() == expectedOffsets)
@@ -2691,6 +2716,15 @@ class CloudDirectAvcStackTest {
                         stats.reportWindow("post", postStart, postEnd)
                         stats.reportWindow("settled", postEnd, settledEnd)
                     }
+                    if (scanArm != null) {
+                        val sourceReads = if (scanArm == "decode") reads else replay
+                        check(liveReads == if (scanArm == "decode") 6 else 0)
+                        Log.i(tag, "STACK_SCAN_SOURCE liveReads=$liveReads " +
+                            "sourceWallNs=${sourceReads.joinToString(",") { it.nativeNs.toString() }} " +
+                            "suppliedMs=${suppliedAt.joinToString(",")}")
+                    }
+                    // No file writes during playback measurements. Only the isolated test owns this cache.
+                    if (scanArm == "decode") saveReplay(replayFile, reads)
                 } finally {
                     stats.close()
                 }
@@ -2710,6 +2744,43 @@ class CloudDirectAvcStackTest {
             }
         }
     }
+
+    private fun saveReplay(file: File, reads: List<CloudDirectAvcAndroidTest.Read>) {
+        check(reads.size == 6 && file.createNewFile())
+        DataOutputStream(file.outputStream().buffered()).use { out ->
+            for (read in reads) {
+                out.writeLong(read.nativeNs)
+                out.writeUTF(read.packetHash)
+                out.writeUTF(read.rawHash)
+                out.writeInt(read.frames.size)
+                for (frame in read.frames) {
+                    out.writeLong(frame.timeUs)
+                    out.writeLong(frame.edges)
+                    check(frame.pixels.size == STACK_PICTURE_GRID * STACK_PICTURE_GRID)
+                    frame.pixels.forEach { out.writeInt(it.toRawBits()) }
+                }
+            }
+        }
+    }
+
+    private fun loadReplay(file: File): List<CloudDirectAvcAndroidTest.Read> =
+        DataInputStream(file.inputStream().buffered()).use { input ->
+            List(6) { index ->
+                val wallNs = input.readLong()
+                val packetHash = input.readUTF()
+                val rawHash = input.readUTF()
+                val count = input.readInt()
+                check(wallNs in 1..45_000_000_000L && count == if (index == 0) 576 else 864)
+                val frames = List(count) {
+                    val time = input.readLong()
+                    val edges = input.readLong()
+                    val pixels = FloatArray(STACK_PICTURE_GRID * STACK_PICTURE_GRID) { Float.fromBits(input.readInt()) }
+                    StackPictureFrame(time, pixels, edges)
+                }
+                CloudDirectAvcAndroidTest.Read(frames, count + 18, count + 18, count,
+                    packetHash, rawHash, wallNs, 0, 0, 0, 0, 0)
+            }.also { check(input.read() == -1) }
+        }
 
     private fun fixture(name: String, durationMs: Long): MediaFile {
         val resolver = context.contentResolver
@@ -2851,7 +2922,7 @@ class CloudDirectAvcStackTest {
                 "durationMs=${(after.nanos - before.nanos) / 1_000_000} " +
                 "overrunP50Ns=${percentile(50) { it.totalNs - it.budgetNs }} " +
                 "overrunP95Ns=${percentile(95) { it.totalNs - it.budgetNs }} " +
-                "gpuSamples=${measured.count { it.gpuNs > 0 }} $p95")
+                "budgetP50Ns=${percentile(50, UiTiming::budgetNs)} gpuSamples=${measured.count { it.gpuNs > 0 }} $p95")
         }
         fun close() {
             try {

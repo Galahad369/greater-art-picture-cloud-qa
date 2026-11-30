@@ -1872,6 +1872,25 @@ def stack_ui_receipts(lines, action="apply"):
     return result["pid"], video_ok, apply_ok
 
 
+def stack_jank_windows(lines, arm):
+    settled, = [dict(token.split("=", 1) for token in line.split()[1:])
+                for line in lines if line.startswith("STACK_JANK_SETTLED ")]
+    windows = [dict(token.split("=", 1) for token in line.split()[1:])
+               for line in lines if line.startswith("STACK_JANK_WINDOW ")]
+    if tuple(row["phase"] for row in windows) != ("idle", "scan", "post", "settled"):
+        raise ValueError("Require intended-vsync evidence through settled playback in both arms")
+    for row in windows:
+        phase = row["phase"]
+        duration, frames, late, gpu = (int(row[key]) for key in ("durationMs", "frames", "late", "gpuSamples"))
+        if not (frames >= 12 and 0 <= late <= frames and 0 <= gpu <= frames and
+                int(row["overrunP50Ns"]) <= int(row["overrunP95Ns"]) and int(row["budgetP95Ns"]) > 0 and
+                (0 < duration <= 46_000 if phase == "scan" else 4_950 <= duration <= 6_000)):
+            raise ValueError(f"Incomparable Stack frame timings: {arm} {phase}")
+        print(f"STACK_JANK_METRICS arm={arm} missedPct={100 * late / frames:.2f} "
+              + " ".join(f"{key}={value}" for key, value in row.items()))
+    return windows, settled["pause"] == "0" and steady_surface_playback(settled, "settled")
+
+
 def compare_stack_jank(log):
     blocks = log.read_text(encoding="utf-8").split("STACK_JANK_ARM ")
     if len(blocks) != 3:
@@ -1885,26 +1904,9 @@ def compare_stack_jank(log):
         if start != f"arm={action} pid={pid}" or pid in pids:
             raise ValueError("Stack Review comparison mixed arms or reused an app process")
         pids.add(pid)
-        settled, = [dict(token.split("=", 1) for token in line.split()[1:])
-                    for line in lines if line.startswith("STACK_JANK_SETTLED ")]
-        clean_transport &= video_ok and outcome_ok and settled["pause"] == "0" and steady_surface_playback(settled, "settled")
-        windows = [dict(token.split("=", 1) for token in line.split()[1:])
-                   for line in lines if line.startswith("STACK_JANK_WINDOW ")]
-        phases = ("idle", "scan", "post", "settled")
-        if tuple(row["phase"] for row in windows) != phases:
-            raise ValueError("Require intended-vsync evidence through settled playback in both arms")
-        rates = {}
-        for row in windows:
-            phase = row["phase"]
-            duration, frames, late, gpu = (int(row[key]) for key in ("durationMs", "frames", "late", "gpuSamples"))
-            if not (frames >= 12 and 0 <= late <= frames and 0 <= gpu <= frames and
-                    int(row["overrunP50Ns"]) <= int(row["overrunP95Ns"]) and int(row["budgetP95Ns"]) > 0 and
-                    (0 < duration <= 46_000 if phase == "scan" else 4_950 <= duration <= 6_000)):
-                raise ValueError(f"Incomparable Stack frame timings: {action} {phase}")
-            rates[phase] = 100 * late / frames
-            print(f"STACK_JANK_METRICS arm={action} missedPct={rates[phase]:.2f} "
-                  + " ".join(f"{key}={value}" for key, value in row.items()))
-        stats[action] = rates
+        windows, steady = stack_jank_windows(lines, action)
+        clean_transport &= video_ok and outcome_ok and steady
+        stats[action] = {row["phase"]: 100 * int(row["late"]) / int(row["frames"]) for row in windows}
     close, apply = stats["close"], stats["apply"]
     stable = clean_transport and abs(close["idle"] - apply["idle"]) <= 10 and abs(close["scan"] - apply["scan"]) <= 10
     changes = {name: [values[phase] - values["idle"] for phase in ("post", "settled")]
@@ -1922,6 +1924,59 @@ def compare_stack_jank(log):
         result = "mixed"
     print(f"STACK_JANK_SCREEN result={result} cleanTransport={str(clean_transport).lower()} "
           + " ".join(f"{arm}PostDelta={d[0]:.2f} {arm}SettledDelta={d[1]:.2f}" for arm, d in changes.items()))
+
+
+def compare_stack_scan(log):
+    blocks = log.read_text(encoding="utf-8").split("STACK_SCAN_ARM ")
+    if len(blocks) != 3:
+        raise ValueError("Missing or duplicate live-decode and paced-replay arms")
+    results = {}
+    pids = set()
+    for arm, block in zip(("decode", "replay"), blocks[1:], strict=True):
+        start, *lines = block.splitlines()
+        pid, video_ok, outcome_ok = stack_ui_receipts(lines)
+        if start != f"arm={arm} pid={pid}" or pid in pids:
+            raise ValueError("Frame acquisition comparison must use two fresh processes")
+        pids.add(pid)
+        source, = [dict(token.split("=", 1) for token in line.split()[1:])
+                   for line in lines if line.startswith("STACK_SCAN_SOURCE ")]
+        original = tuple(map(int, source["sourceWallNs"].split(",")))
+        milestones = tuple(map(int, source["suppliedMs"].split(",")))
+        windows, steady = stack_jank_windows(lines, arm)
+        idle, scan = windows[:2]
+        idle_overrun, scan_overrun = (int(row["overrunP50Ns"]) / 1_000_000 for row in (idle, scan))
+        idle_budget, scan_budget = (int(row["budgetP50Ns"]) for row in (idle, scan))
+        scan_ms = int(scan["durationMs"])
+        if (source["liveReads"] != ("6" if arm == "decode" else "0") or
+                len(original) != 6 or min(original) <= 0 or sum(original) > 45_000_000_000 or
+                len(milestones) != 6 or not 0 < milestones[0] <= milestones[-1] <= scan_ms or
+                any(a >= b for a, b in zip(milestones, milestones[1:])) or
+                min(idle_budget, scan_budget) <= 0):
+            raise ValueError(f"No qualified acquisition or frame budget evidence for {arm}")
+        results[arm] = (original, milestones, scan_ms, idle_overrun, scan_overrun - idle_overrun,
+                        idle_budget, scan_budget, video_ok and outcome_ok and steady)
+    d, r = results["decode"], results["replay"]
+    if d[0] != r[0]:
+        raise ValueError("Paced replay was not prepared by the same live decoder trial")
+    timeline_delta = max(abs(a - b) for a, b in zip(d[1], r[1], strict=True))
+    matched = (d[7] and r[7] and timeline_delta <= 1_000 and
+               abs(d[2] - r[2]) <= max(750, d[2] * .15) and abs(d[3] - r[3]) <= 4 and
+               max(abs(d[5] - r[5]), abs(d[6] - r[6])) <= 2_000_000)
+    if not matched:
+        result = "unmatched-load"
+    elif d[4] >= 6 and r[4] <= 3 and d[4] - r[4] >= 5:
+        result = "live-acquisition-linked"
+    elif min(d[4], r[4]) >= 6:
+        result = "both-arms"
+    elif max(d[4], r[4]) <= 3:
+        result = "not-reproduced"
+    else:
+        result = "mixed"
+    print(f"STACK_SCAN_SCREEN result={result} decodeMs={d[2]} replayMs={r[2]} "
+          f"maxTimelineDeltaMs={timeline_delta} decodeIdleOverrunMs={d[3]:.2f} "
+          f"replayIdleOverrunMs={r[3]:.2f} decodeOverrunRiseMs={d[4]:.2f} "
+          f"replayOverrunRiseMs={r[4]:.2f} decodeBudgetNs={d[5]},{d[6]} "
+          f"replayBudgetNs={r[5]},{r[6]} steadyDecode={str(d[7]).lower()} steadyReplay={str(r[7]).lower()}")
 
 
 def verify_review_receipt(path, phase):
@@ -1984,6 +2039,7 @@ def main():
     parser.add_argument("--prepare-direct-avc-stack", action="store_true", help="Stage the P38 reader for the actual hosted Stack screen")
     parser.add_argument("--verify-direct-avc-stack", action="store_true", help="Require exact Quick, Review, Apply and production playback evidence")
     parser.add_argument("--compare-stack-jank", action="store_true", help="Compare Close versus Apply under the same real Stack workload")
+    parser.add_argument("--compare-stack-scan", action="store_true", help="Compare live picture acquisition with paced exact-frame replay")
     parser.add_argument("--direct-avc-low-cpu", action="store_true", help="Require all six P37 evidence hashes")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
@@ -2029,6 +2085,9 @@ def main():
         return
     if args.compare_stack_jank:
         compare_stack_jank(args.directory)
+        return
+    if args.compare_stack_scan:
+        compare_stack_scan(args.directory)
         return
     if args.verify_direct_avc_android:
         verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair",
