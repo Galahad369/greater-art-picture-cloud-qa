@@ -45,6 +45,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -101,6 +102,47 @@ class CloudPictureProbeTest {
             benchmarkWorkers(pair, workers, load, playback)
         } finally {
             playback?.close()
+        }
+    }
+
+    @Test fun referenceDecoderProbe(): Unit = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val route = requireNotNull(args.getString("gaDecoderRoute"))
+        val pair = requireNotNull(args.getString("gaRoutePair")).toInt()
+        require((route == "local" || route == "platform") && pair in 1..5)
+        val reference = fixture("hd/reference.mp4", 72_000)
+        val playback = PlaybackProbe(fixture("hd/playback.mp4", 72_000))
+        try {
+            playback.start()
+            delay(500)
+            val idleStart = playback.snapshot()
+            delay(2_000)
+            val idleEnd = playback.snapshot()
+            Log.i("GA-CloudRouteBench", "begin pair=$pair route=$route")
+            val start = SystemClock.elapsedRealtime()
+            // Exact production reference windows and reader; only the existing
+            // analysis decoder preference changes. Playback is unchanged.
+            val read = withTimeoutOrNull(45_000L) {
+                StackPictureAlign(instrumentation.targetContext)
+                    .readSamples(reference, StackPictureSearch.QUICK, allowLocalAvc = route == "local")
+            }
+            val elapsed = SystemClock.elapsedRealtime() - start
+            val after = playback.snapshot()
+            val samples = (read as? StackPictureReadResult.Ready)?.samples
+            val separate = samples?.windows?.zipWithNext()?.all { (a, b) -> a.endUs < b.startUs } == true
+            val codecs = samples?.decoderNames?.sorted()?.joinToString(",") ?: "-"
+            val evidence = samples?.let { fingerprint(it, includeCodecs = false) } ?: "-"
+            // Report a timeout for the comparator to reject, not as a match
+            // or reason to skip the other arm of the first pair.
+            Log.i("GA-CloudRouteBench",
+                "pair=$pair route=$route pid=${Process.myPid()} analysisMs=$elapsed timeout=${read == null} " +
+                    "failure=${(read as? StackPictureReadResult.Failed)?.reason ?: "-"} " +
+                    "codec=$codecs fallbacks=${samples?.fallbackWindows?.size ?: -1} " +
+                    "windows=${samples?.windows?.size ?: 0} separate=$separate " +
+                    "retained=${samples?.frames?.size ?: 0} evidence=$evidence " +
+                    idleEnd.reportSince(idleStart, "idle") + " " + after.reportSince(idleEnd, "scan"))
+        } finally {
+            playback.close()
         }
     }
 
@@ -307,10 +349,10 @@ class CloudPictureProbeTest {
                 "${prefix}Gaps=${gaps - before.gaps}"
     }
 
-    private fun fingerprint(samples: StackPictureSamples): String {
+    private fun fingerprint(samples: StackPictureSamples, includeCodecs: Boolean = true): String {
         val hash = MessageDigest.getInstance("SHA-256")
-        hash.update((samples.windows.toString() + samples.decoderNames.sorted() +
-            samples.fallbackWindows.sorted()).toByteArray(Charsets.UTF_8))
+        val codecEvidence = if (includeCodecs) "${samples.decoderNames.sorted()}${samples.fallbackWindows.sorted()}" else ""
+        hash.update((samples.windows.toString() + codecEvidence).toByteArray(Charsets.UTF_8))
         val bytes = ByteBuffer.allocate(16 + STACK_PICTURE_GRID * STACK_PICTURE_GRID * 4)
         for (frame in samples.frames) {
             bytes.clear()
