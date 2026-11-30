@@ -2114,3 +2114,215 @@ private class CloudCallbackDelivery : MediaCodec.Callback() {
     }
 }
 GA_QUICK_CALLBACK_TYPES_END */
+
+/* GA_DIRECT_AVC_JVM_BEGIN
+package com.local.listentomusic.playback
+
+import java.io.DataInputStream
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToLong
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.FixMethodOrder
+import org.junit.Test
+import org.junit.runners.MethodSorters
+
+/** Hosted Linux feasibility test, not an Android player test. */
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
+class CloudDirectAvcTest {
+    private val quick = StackPictureSearch.QUICK
+    private val wide = StackPictureSearch.WIDE
+    private val root: Path
+        get() {
+            check(System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUNNER_ENVIRONMENT") == "github-hosted")
+            val root = Path.of(requireNotNull(System.getenv("GA_DIRECT_AVC_SCRATCH"))).toRealPath()
+            check(root.startsWith(Path.of(requireNotNull(System.getenv("RUNNER_TEMP"))).toRealPath()))
+            return root
+        }
+
+    private data class Read(
+        val frames: List<StackPictureFrame>, val packets: Int, val output: Int, val raw: Int,
+        val packetHash: String, val rawHash: String, val nativeNs: Long, val sampleNs: Long,
+        val seekNs: Long, val demuxNs: Long, val decodeNs: Long, val lumaNs: Long,
+    )
+
+    @Test fun allSixUseTheSameEvidenceBudgetAndMatcher() {
+        val began = System.nanoTime()
+        val deadline = began + 45_000_000_000L
+        val windows = stackPictureWindows(72_000_000L, quick)
+        assertEquals(3, windows.size)
+        val reference = read("hd/reference.mp4", windows, deadline)
+        assertEquals(594, reference.packets)
+        assertEquals(594, reference.output)
+        assertEquals(576, reference.raw)
+        assertEquals("fa939a4df5447e05ed289c8559ed3d0063c66a6ee52b3bdf73e9554c236fc858", reference.packetHash)
+        assertEquals("12ac141396adb719a787945a5209478471a5ffb5718f8b832adb4d7be8e6e8e3", reference.rawHash)
+        val selected = selectedHash(windows, reference.frames)
+        assertEquals("56bea6122f9edaf50972a9a13a3a294c3aa4537c34b10c5e5764d8db07e9fd5f", selected)
+        val reads = mutableListOf(reference)
+        val expected = listOf(500_000L, 250_000L, null, 1_000_000L, 1_500_000L)
+        val files = listOf("shift-500ms", "shift-250ms", "unrelated", "shift-1000ms", "shift-1500ms")
+        var scoreNs = 0L
+        val scoreStart = System.nanoTime()
+        val anchors = requireNotNull(prepareStackPictureReference(reference.frames) { checkDeadline(deadline) })
+        scoreNs += System.nanoTime() - scoreStart
+        val offsets = files.zip(expected).map { (name, target) ->
+            val plan = stackPictureCompanionWindows(windows, 72_000_000L + (target ?: 0L), quick)
+            val result = read("hd/$name.mp4", plan, deadline)
+            assertEquals(882, result.packets)
+            assertEquals(882, result.output)
+            assertEquals(864, result.raw)
+            reads += result
+            val start = System.nanoTime()
+            val offset = estimateStackPictureOffset(anchors, result.frames, quick) { checkDeadline(deadline) }
+            scoreNs += System.nanoTime() - start
+            assertEquals(name, target, offset?.offsetUs?.roundToLong())
+            offset?.offsetUs?.roundToLong()
+        }
+        checkDeadline(deadline)
+        val elapsed = System.nanoTime() - began
+        val scored = reads.sumOf { it.frames.size }
+        assertEquals(4_896, scored)
+        println("DIRECT_AVC_REFERENCE_PARITY packets=594 outputs=594 frames=576 " +
+            "packetHash=${reference.packetHash} rawHash=${reference.rawHash} selectedHash=$selected")
+        println("DIRECT_AVC_QUICK totalNs=$elapsed nativeNs=${reads.sumOf { it.nativeNs }} " +
+            "seekNs=${reads.sumOf { it.seekNs }} demuxNs=${reads.sumOf { it.demuxNs }} " +
+            "decodeNs=${reads.sumOf { it.decodeNs }} lumaNs=${reads.sumOf { it.lumaNs }} " +
+            "sampleNs=${reads.sumOf { it.sampleNs }} scoreNs=$scoreNs " +
+            "packets=${reads.sumOf { it.packets }} outputs=${reads.sumOf { it.output }} scored=$scored " +
+            "offsetsUs=${offsets.joinToString(",")}")
+    }
+
+    @Test fun rejectionControlsRejectConflictsAndOffsetsOutsideQuick() {
+        val editDeadline = System.nanoTime() + 45_000_000_000L
+        val hd = stackPictureWindows(72_000_000L, quick)
+        val reference = read("hd/reference.mp4", hd, editDeadline)
+        val edited = read("hd/edited-offsets.mp4", stackPictureCompanionWindows(hd, 72_000_000L, quick), editDeadline)
+        assertNull(estimateStackPictureOffset(reference.frames, edited.frames, quick) { checkDeadline(editDeadline) })
+        val quickDeadline = System.nanoTime() + 45_000_000_000L
+        val small = stackPictureWindows(36_000_000L, quick)
+        val quickRef = read("small/reference.mp4", small, quickDeadline)
+        val quickLate = read("small/shift-27s.mp4", stackPictureCompanionWindows(small, 63_000_000L, quick), quickDeadline)
+        assertNull(estimateStackPictureOffset(quickRef.frames, quickLate.frames, quick) { checkDeadline(quickDeadline) })
+        val wideDeadline = System.nanoTime() + 90_000_000_000L
+        val wideRef = read("small/reference.mp4", stackPictureWindows(36_000_000L, wide), wideDeadline)
+        val wideLate = read("small/shift-27s.mp4", stackPictureWindows(63_000_000L, wide), wideDeadline)
+        val far = estimateStackPictureOffset(wideRef.frames, wideLate.frames, wide) { checkDeadline(wideDeadline) }
+        assertEquals(27_000_000L, far?.offsetUs?.roundToLong())
+        println("DIRECT_AVC_NEGATIVE_CONTROLS=PASS")
+    }
+
+    private fun checkDeadline(deadline: Long) = check(System.nanoTime() < deadline) { "Direct AVC scan reached its time limit" }
+
+    private fun read(name: String, windows: List<StackPictureWindow>, deadline: Long): Read {
+        checkDeadline(deadline)
+        val home = root
+        val source = home.resolve(name)
+        val hd = name.startsWith("hd/")
+        val args = listOf(home.resolve("direct-avc").toString(), source.toString(),
+            if (hd) "1920" else "320", if (hd) "1080" else "192") +
+            windows.flatMap { listOf(it.startUs.toString(), it.endUs.toString()) }
+        val temp = Files.createTempFile(home, "direct-", ".frames")
+        try {
+            val start = System.nanoTime()
+            val process = ProcessBuilder(args).redirectOutput(temp.toFile()).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+            if (!process.waitFor((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)) {
+                process.destroyForcibly()
+                error("Direct AVC scan reached its time limit while decoding")
+            }
+            check(process.exitValue() == 0) { "Direct AVC decode failed for $name" }
+            val nativeNs = System.nanoTime() - start
+            val parseStart = System.nanoTime()
+            val frames = ArrayList<StackPictureFrame>()
+            val packets = MessageDigest.getInstance("SHA-256")
+            val raw = MessageDigest.getInstance("SHA-256")
+            val stamp = ByteBuffer.allocate(8)
+            val y = ByteArray(STACK_PICTURE_GRID * STACK_PICTURE_GRID)
+            val pixels = FloatArray(y.size)
+            var inputs = 0
+            var outputs = 0
+            var rawPictures = 0
+            var finished = 0
+            var last = Long.MIN_VALUE
+            var sampler: StackPictureNearestSampler? = null
+            val timing = linkedMapOf('S' to -1L, 'R' to -1L, 'C' to -1L, 'L' to -1L)
+            DataInputStream(Files.newInputStream(temp).buffered()).use { input ->
+                while (true) {
+                    checkDeadline(deadline)
+                    val tag = input.readUnsignedByte().toChar()
+                    val value = input.readLong()
+                    when (tag) {
+                        'W' -> {
+                            check(sampler == null && value == finished.toLong() && finished < windows.size)
+                            sampler = StackPictureNearestSampler(30, windows[finished].endUs) { time, grid ->
+                                stackPictureFrame(time, grid)?.let(frames::add)
+                            }
+                            last = Long.MIN_VALUE
+                        }
+                        'P' -> {
+                            check(sampler != null)
+                            packets.update(stamp.putLong(0, value).array())
+                            inputs++
+                        }
+                        'D' -> {
+                            check(sampler != null && value > last)
+                            last = value
+                            outputs++
+                        }
+                        'F' -> {
+                            val window = windows[finished]
+                            check(value == last && value in window.startUs until window.endUs)
+                            input.readFully(y)
+                            raw.update(stamp.putLong(0, value).array())
+                            raw.update(y)
+                            for (i in y.indices) pixels[i] = (y[i].toInt() and 255).toFloat()
+                            requireNotNull(sampler).offer(value, pixels)
+                            rawPictures++
+                        }
+                        'E' -> {
+                            check(value == finished.toLong())
+                            requireNotNull(sampler).finish()
+                            sampler = null
+                            finished++
+                        }
+                        'S', 'R', 'C', 'L' -> {
+                            check(finished == windows.size && value >= 0 && timing[tag] == -1L)
+                            timing[tag] = value
+                        }
+                        'Z' -> {
+                            check(finished == windows.size && sampler == null && value == 0L)
+                            check(timing.values.all { it >= 0 } && input.read() == -1)
+                            break
+                        }
+                        else -> error("Invalid native picture receipt")
+                    }
+                }
+            }
+            check(frames.isNotEmpty() && frames.size <= rawPictures && rawPictures <= outputs && outputs <= inputs)
+            return Read(frames, inputs, outputs, rawPictures, hex(packets), hex(raw), nativeNs, System.nanoTime() - parseStart,
+                timing.getValue('S'), timing.getValue('R'), timing.getValue('C'), timing.getValue('L'))
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+    }
+
+    private fun selectedHash(windows: List<StackPictureWindow>, frames: List<StackPictureFrame>): String {
+        val hash = MessageDigest.getInstance("SHA-256")
+        hash.update(windows.toString().toByteArray(Charsets.UTF_8))
+        val bytes = ByteBuffer.allocate(16 + STACK_PICTURE_GRID * STACK_PICTURE_GRID * 4)
+        for (frame in frames) {
+            bytes.clear()
+            bytes.putLong(frame.timeUs).putLong(frame.edges)
+            frame.pixels.forEach { bytes.putFloat(it) }
+            hash.update(bytes.array())
+        }
+        return hex(hash)
+    }
+
+    private fun hex(digest: MessageDigest) = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+}
+GA_DIRECT_AVC_JVM_END */

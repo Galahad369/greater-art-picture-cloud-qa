@@ -34,6 +34,7 @@ case "$mode" in
   quick-stage-profile) fixture_options=(); worker_load=off ;;
   decoder-callbacks) fixture_options=(); worker_load=off; callback_route=local ;;
   decoder-platform-callbacks) fixture_options=(); worker_load=off; callback_route=platform ;;
+  direct-avc-host) fixture_options=(); worker_load=off ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -51,6 +52,40 @@ free_kib=$(df -Pk "${RUNNER_TEMP:?}" | awk 'NR == 2 { print $4 }')
 if (( free_kib < 6 * 1024 * 1024 )); then
   echo "Less than 6 GiB for SDK, debug build and generated fixtures." >&2
   exit 4
+fi
+
+if [[ $mode == direct-avc-host ]]; then
+  # A CPU feasibility check on the standard runner. No emulator or APK here.
+  mem_kib=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+  printf 'DIRECT_AVC_HOST vcpus=%s memAvailableKiB=%s diskAvailableKiB=%s kvmUsed=false\n' "$(nproc)" "$mem_kib" "$free_kib"
+  [[ -n $mem_kib ]] && (( mem_kib >= 6 * 1024 * 1024 ))
+  if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null ||
+     ! pkg-config --exists libavformat libavcodec libavutil; then
+    sudo apt-get update -qq
+    sudo apt-get install -y --no-install-recommends ffmpeg pkg-config libavformat-dev libavcodec-dev libavutil-dev
+  fi
+  scratch=$(mktemp -d "$RUNNER_TEMP/ga-direct-avc.XXXXXXXX")
+  python3 -B "$kit/make_fixtures.py" --hd "$scratch/hd"
+  python3 -B "$kit/make_fixtures.py" "$scratch/small"
+  python3 -B "$kit/make_fixtures.py" --prepare-direct-avc "$scratch"
+  export GA_DIRECT_AVC_SCRATCH="$scratch"
+  read -r -a av_cflags <<< "$(pkg-config --cflags libavformat libavcodec libavutil)"
+  read -r -a av_libs <<< "$(pkg-config --libs libavformat libavcodec libavutil)"
+  cc -O3 -Wall -Wextra -Werror "${av_cflags[@]}" "$scratch/direct_avc.c" "${av_libs[@]}" -o "$scratch/direct-avc"
+  sha256sum "$scratch/direct_avc.c" "$scratch/direct-avc" "$scratch/hd/"*.mp4
+  pkg-config --modversion libavcodec
+  native_test='greater-art/app/src/test/java/com/local/listentomusic/playback/CloudDirectAvcTest.kt'
+  [[ $(git -C "$source_root" status --porcelain --untracked-files=all) == "?? $native_test" ]]
+  sha256sum "$source_root/$native_test"
+  (
+    cd "$android_project"
+    bash ./gradlew :app:testDebugUnitTest --no-daemon \
+      --tests 'com.local.listentomusic.playback.CloudDirectAvcTest' \
+      --tests 'com.local.listentomusic.playback.StackPictureAlignmentTest'
+  )
+  xml="$android_project/app/build/test-results/testDebugUnitTest/TEST-com.local.listentomusic.playback.CloudDirectAvcTest.xml"
+  python3 -B "$kit/make_fixtures.py" --verify-direct-avc "$xml"
+  exit 0
 fi
 
 if [[ $mode == review-freshness ]]; then

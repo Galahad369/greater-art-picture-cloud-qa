@@ -1448,6 +1448,198 @@ def compare_quick_callbacks(log, pairs, route="local"):
     print(f"QUICK_CALLBACK_SCREEN pairs={pairs} advance={str(advance).lower()}")
 
 
+DIRECT_AVC_SOURCE = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/intreadwrite.h>
+
+/* Synthetic MP4 only. No rendering, frame skipping, or analysis resizing. */
+struct timings { int64_t seek, read, decode, sample; };
+static const AVRational micros = {1, 1000000};
+
+static int64_t now_ns(void) {
+    struct timespec clock;
+    if (clock_gettime(CLOCK_MONOTONIC, &clock) != 0) abort();
+    return (int64_t)clock.tv_sec * 1000000000 + clock.tv_nsec;
+}
+
+static int tagged_time(char tag, int64_t value) {
+    uint8_t out[9] = {(uint8_t)tag};
+    AV_WB64(out + 1, (uint64_t)value);
+    return fwrite(out, 1, sizeof(out), stdout) == sizeof(out) ? 0 : -1;
+}
+
+static int64_t micros_floor(int64_t pts, AVRational time_base) {
+    return av_rescale_q_rnd(pts, time_base, micros, AV_ROUND_DOWN);
+}
+
+static int drain(AVCodecContext *codec, AVFrame *frame, AVRational time_base,
+                 int width, int height, int64_t start, int64_t end, int eos, struct timings *timing) {
+    for (;;) {
+        int64_t begin = now_ns();
+        int status = avcodec_receive_frame(codec, frame);
+        timing->decode += now_ns() - begin;
+        if (status == AVERROR(EAGAIN)) return eos ? -1 : 0;
+        if (status == AVERROR_EOF) return eos ? 0 : -1;
+        if (status < 0 || frame->pts == AV_NOPTS_VALUE || frame->width != width ||
+            frame->height != height || frame->format != AV_PIX_FMT_YUV420P ||
+            !frame->data[0] || frame->linesize[0] < width || frame->decode_error_flags) return -1;
+        int64_t pts = micros_floor(frame->pts, time_base);
+        if (tagged_time('D', pts) < 0) return -1;
+        if (pts >= start && pts < end) {
+            begin = now_ns();
+            uint8_t y[256];
+            for (int row = 0; row < 16; row++) {
+                int py = (2 * row + 1) * height / 32;
+                for (int col = 0; col < 16; col++) {
+                    int px = (2 * col + 1) * width / 32;
+                    y[16 * row + col] = frame->data[0][py * frame->linesize[0] + px];
+                }
+            }
+            if (tagged_time('F', pts) < 0 || fwrite(y, 1, sizeof(y), stdout) != sizeof(y)) return -1;
+            timing->sample += now_ns() - begin;
+        }
+    }
+}
+
+static int send(AVCodecContext *codec, const AVPacket *pkt, struct timings *timing) {
+    int64_t begin = now_ns();
+    int status = avcodec_send_packet(codec, pkt);
+    timing->decode += now_ns() - begin;
+    return status;
+}
+
+int main(int argc, char **argv) {
+    AVFormatContext *input = NULL;
+    AVCodecContext *codec = NULL;
+    AVFrame *frame = NULL;
+    AVPacket *packet = NULL;
+    struct timings timing = {0};
+    int status = 1;
+    av_log_set_level(AV_LOG_ERROR);
+    if (argc < 6 || argc > 12 || (argc - 4) % 2 != 0) return 2;
+    int width = atoi(argv[2]), height = atoi(argv[3]);
+    if (!((width == 1920 && height == 1080) || (width == 320 && height == 192))) return 2;
+    const AVInputFormat *mov = av_find_input_format("mov");
+    if (!mov || avformat_open_input(&input, argv[1], mov, NULL) < 0 ||
+        avformat_find_stream_info(input, NULL) < 0) goto cleanup;
+    int track = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (track < 0) goto cleanup;
+    const AVStream *stream = input->streams[track];
+    const AVCodecParameters *params = stream->codecpar;
+    if (params->codec_id != AV_CODEC_ID_H264 || params->width != width || params->height != height) goto cleanup;
+    const AVCodec *h264 = avcodec_find_decoder(AV_CODEC_ID_H264);
+    if (!h264) goto cleanup;
+    codec = avcodec_alloc_context3(h264);
+    frame = av_frame_alloc();
+    packet = av_packet_alloc();
+    if (!codec || !frame || !packet || avcodec_parameters_to_context(codec, params) < 0) goto cleanup;
+    codec->pkt_timebase = stream->time_base;
+    codec->thread_count = 2;
+    codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+    codec->err_recognition = AV_EF_EXPLODE;
+    if (avcodec_open2(codec, h264, NULL) < 0) goto cleanup;
+    for (int arg = 4; arg < argc; arg += 2) {
+        int64_t start = strtoll(argv[arg], NULL, 10), end = strtoll(argv[arg + 1], NULL, 10);
+        if (start < 0 || end <= start || end > 210000000) goto cleanup;
+        int64_t begin = now_ns();
+        if (av_seek_frame(input, track, av_rescale_q(start, micros, stream->time_base), AVSEEK_FLAG_BACKWARD) < 0) goto cleanup;
+        avcodec_flush_buffers(codec);
+        timing.seek += now_ns() - begin;
+        if (tagged_time('W', (arg - 4) / 2) < 0) goto cleanup;
+        for (;;) {
+            begin = now_ns();
+            int read = av_read_frame(input, packet);
+            timing.read += now_ns() - begin;
+            if (read == AVERROR_EOF) break;
+            if (read < 0) goto cleanup;
+            if (packet->stream_index == track) {
+                if (packet->pts == AV_NOPTS_VALUE) goto cleanup;
+                int64_t pts = micros_floor(packet->pts, stream->time_base);
+                if (pts >= end + 250000) {
+                    av_packet_unref(packet);
+                    break;
+                }
+                if (tagged_time('P', pts) < 0 || send(codec, packet, &timing) < 0 ||
+                    drain(codec, frame, stream->time_base, width, height, start, end, 0, &timing) < 0) goto cleanup;
+            }
+            av_packet_unref(packet);
+        }
+        if (send(codec, NULL, &timing) < 0 ||
+            drain(codec, frame, stream->time_base, width, height, start, end, 1, &timing) < 0 ||
+            tagged_time('E', (arg - 4) / 2) < 0) goto cleanup;
+    }
+    if (tagged_time('S', timing.seek) < 0 || tagged_time('R', timing.read) < 0 ||
+        tagged_time('C', timing.decode) < 0 || tagged_time('L', timing.sample) < 0 ||
+        tagged_time('Z', 0) < 0 || fflush(stdout) != 0) goto cleanup;
+    status = 0;
+cleanup:
+    if (status) fputs("direct AVC probe failed; refuse partial evidence\n", stderr);
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    avcodec_free_context(&codec);
+    avformat_close_input(&input);
+    return status;
+}
+"""
+
+
+def prepare_direct_avc(scratch):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise ValueError("The direct AVC probe is for the disposable hosted runner")
+    if not scratch.resolve().is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve()):
+        raise ValueError("Direct AVC staging must use task-owned runner scratch")
+    project = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
+    tests = project / "app/src/test/java/com/local/listentomusic/playback"
+    kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
+    start, end = "/* GA_DIRECT_AVC_JVM_BEGIN\n", "\nGA_DIRECT_AVC_JVM_END */"
+    if kit.count(start) != 1 or kit.count(end) != 1:
+        raise ValueError("Missing or duplicated direct AVC JVM probe")
+    for path, body in [(scratch / "direct_avc.c", DIRECT_AVC_SOURCE),
+                       (tests / "CloudDirectAvcTest.kt", kit.split(start)[1].split(end)[0] + "\n")]:
+        with path.open("x", encoding="utf-8") as output:
+            output.write(body)
+    # A conflicting edit across regions must not become a confident offset.
+    seed = pictures(1907, FPS * HD[2])
+    encode(scratch / "hd/edited-offsets.mp4", conflicting_pictures(seed), HD)
+
+
+def verify_direct_avc(path):
+    suite = ET.parse(path).getroot()
+    if (int(suite.get("tests", "0")) != 2 or int(suite.get("failures", "-1")) != 0 or
+            int(suite.get("errors", "-1")) != 0 or int(suite.get("skipped", "-1")) != 0):
+        raise ValueError("Direct decoder score or accuracy tests did not pass")
+    output = suite.findtext("system-out") or ""
+    references = [dict(token.split("=", 1) for token in line.split()[1:])
+                  for line in output.splitlines() if line.startswith("DIRECT_AVC_REFERENCE_PARITY ")]
+    receipts = [dict(token.split("=", 1) for token in line.split()[1:])
+                for line in output.splitlines() if line.startswith("DIRECT_AVC_QUICK ")]
+    if len(receipts) != 1 or output.splitlines().count("DIRECT_AVC_NEGATIVE_CONTROLS=PASS") != 1:
+        raise ValueError("Missing full-six and rejection receipts")
+    if references != [{
+        "packets": "594", "outputs": "594", "frames": "576",
+        "packetHash": "fa939a4df5447e05ed289c8559ed3d0063c66a6ee52b3bdf73e9554c236fc858",
+        "rawHash": "12ac141396adb719a787945a5209478471a5ffb5718f8b832adb4d7be8e6e8e3",
+        "selectedHash": "56bea6122f9edaf50972a9a13a3a294c3aa4537c34b10c5e5764d8db07e9fd5f",
+    }]:
+        raise ValueError("Native pixels or timestamps differ from the original Android reference")
+    row = receipts[0]
+    if (row["packets"] != "5004" or row["outputs"] != "5004" or row["scored"] != "4896" or
+            row["offsetsUs"] != "500000,250000,null,1000000,1500000" or
+            not 0 < int(row["totalNs"]) <= 45_000_000_000):
+        raise ValueError("Incomplete six-clip host decode, wrong offset, or deadline miss")
+    for line in output.splitlines():
+        if line.startswith(("DIRECT_AVC_", "DIRECT_AVC_NEGATIVE")):
+            print(line)
+    print(f"DIRECT_AVC_HOST_SCREEN androidHeadroom={str(int(row['totalNs']) <= 22_500_000_000).lower()}")
+
+
 def verify_review_receipt(path, phase):
     suite = ET.parse(path).getroot()
     if any(suite.attrib.get(key) != value for key, value in
@@ -1501,6 +1693,8 @@ def main():
     parser.add_argument("--prepare-quick-callbacks", action="store_true", help="Stage exact-reference buffer delivery test")
     parser.add_argument("--compare-quick-callbacks", type=int, choices=[1, 2], help="Compare same-frame callback delivery")
     parser.add_argument("--callback-codec", choices=["local", "platform"], default="local", help="Require the selected Android decoder route")
+    parser.add_argument("--prepare-direct-avc", action="store_true", help="Stage the isolated direct AVC and unchanged-matcher probe")
+    parser.add_argument("--verify-direct-avc", action="store_true", help="Verify the hosted native decode and matcher receipts")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
     parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
@@ -1527,6 +1721,12 @@ def main():
         return
     if args.compare_quick_callbacks:
         compare_quick_callbacks(args.directory, args.compare_quick_callbacks, args.callback_codec)
+        return
+    if args.prepare_direct_avc:
+        prepare_direct_avc(args.directory)
+        return
+    if args.verify_direct_avc:
+        verify_direct_avc(args.directory)
         return
     if args.prepare_platform_workers:
         prepare_complete_quick(args.directory, platform_workers=True)

@@ -18,6 +18,7 @@ on:
           - quick-stage-profile
           - decoder-callbacks
           - decoder-platform-callbacks
+          - direct-avc-host
           - wider-reuse
           - wider-partial
           - wider-user-flow
