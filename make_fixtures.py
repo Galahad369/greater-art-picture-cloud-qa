@@ -395,6 +395,65 @@ public final class CloudPictureReviewFreshnessTest {
         out.write(section("PATCH"))
 
 
+def prepare_stack_flow(directory):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise ValueError("Stack fixtures are restricted to the disposable GitHub runner")
+    source = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
+    assets = source / "app/src/androidTest/assets/ga-cloud-picture"
+    tests = source / "app/src/androidTest/java/com/local/listentomusic/playback"
+    kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
+    def payload(label):
+        start, stop = f"/* GA_{label}_BEGIN\n", f"\nGA_{label}_END */"
+        if kit.count(start) != 1 or kit.count(stop) != 1:
+            raise ValueError(f"Missing or duplicate fixture: {label}")
+        return kit.split(start, 1)[1].split(stop, 1)[0] + "\n"
+    with (tests / "CloudStackPictureFlowTest.kt").open("x", encoding="utf-8") as out:
+        out.write(payload("STACK_FLOW_TEST"))
+    for name, label in (("picture-review-guard.patch", "REVIEW_PATCH"), ("picture-live-transport.patch", "STACK_FLOW_PATCH")):
+        with (directory / name).open("x", encoding="utf-8") as out:
+            out.write(payload(label))
+    output = assets / "stack-flow"
+    output.mkdir()
+    for name, count in (("reference.mp4", 1728), ("shift-500ms.mp4", 1740)):
+        original, companion = assets / "hd" / name, output / name
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-n", "-i", str(original),
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest",
+            "-movflags", "+faststart", str(companion),
+        ], check=True, timeout=80)
+        check_video(companion, count, HD)
+        hashes = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
+                  "-show_data_hash", "sha256", "-show_entries", "packet=data_hash", "-of", "csv=p=0"]
+        a = subprocess.check_output([*hashes, str(original)], timeout=15)
+        b = subprocess.check_output([*hashes, str(companion)], timeout=15)
+        if a != b or len(a.splitlines()) != count:
+            raise ValueError("Adding the silent audio fixture changed video picture packets")
+        print(f"STACK_FLOW_VIDEO_PAYLOADS=IDENTICAL file={name} frames={count}")
+
+
+def verify_stack_flow_receipt(path, phase):
+    records = [line[len("STACK_FLOW_RECEIPT "):] for line in path.read_text(encoding="utf-8").splitlines()
+               if line.startswith("STACK_FLOW_RECEIPT ")]
+    if len(records) != (1 if phase == "baseline" else 2):
+        raise ValueError("Missing or duplicate completed Stack flows")
+    rows = [dict(item.split("=", 1) for item in record.split()) for record in records]
+    if len({row["pid"] for row in rows}) != len(rows):
+        raise ValueError("The Stack phases shared an app process")
+    row = rows[-1]
+    if (row["sourceWidth"] != "1920" or row["sourceHeight"] != "1080"
+            or not abs(float(row["appliedUs"]) - 500_000) <= 2_000
+            or row["soundPauseCancel"] != "true" or row["pictureCancel"] != "true"
+            or not 1 <= int(row["elapsedWithGateMs"]) <= 48_000):
+        raise ValueError("Full-resolution view, Apply, cancellation or Quick timeout controls failed")
+    wants_video = phase == "candidate"
+    if any(row[key] != str(wants_video).lower() for key in ("queuedVideo", "decodeVideo", "pictureCancelPlaying")):
+        raise ValueError("The expected native video result was not reproduced")
+    if (wants_video and int(row["pauseEvents"]) != 0) or (not wants_video and int(row["pauseEvents"]) < 1):
+        raise ValueError("Unexpected transport state during picture analysis")
+    print(f"STACK_FLOW_{phase.upper()}=QUALIFIED " + records[-1])
+
+
 def verify_review_receipt(path, phase):
     suite = ET.parse(path).getroot()
     if any(suite.attrib.get(key) != value for key, value in
@@ -435,7 +494,15 @@ def main():
     parser.add_argument("--overlay-wider", action="store_true", help="Instrument the disposable decoder for raw frame parity")
     parser.add_argument("--prepare-review", action="store_true", help="Stage the pinned synthetic Apply test and patch")
     parser.add_argument("--verify-review-receipt", choices=["baseline", "candidate"], help="Require the intended red or green Apply test")
+    parser.add_argument("--prepare-stack-flow", action="store_true", help="Stage the real Stack flow and generated fixtures")
+    parser.add_argument("--verify-stack-flow", choices=["baseline", "candidate"], help="Require actual native Stack receipt")
     args = parser.parse_args()
+    if args.prepare_stack_flow:
+        prepare_stack_flow(args.directory)
+        return
+    if args.verify_stack_flow:
+        verify_stack_flow_receipt(args.directory, args.verify_stack_flow)
+        return
     if args.prepare_review:
         prepare_review(args.directory)
         return

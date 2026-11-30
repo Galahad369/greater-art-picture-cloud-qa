@@ -30,6 +30,7 @@ case "$mode" in
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-playback) fixture_options=(); worker_load=off ;;
   review-freshness) fixture_options=(); worker_load=off ;;
+  stack-flow) fixture_options=(); worker_load=off ;;
   *) echo "Unsupported probe mode." >&2; exit 2 ;;
 esac
 
@@ -126,10 +127,10 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == wider-reuse || $mode == wider-playback ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == wider-reuse || $mode == wider-playback || $mode == stack-flow ]]; then
   hd_options=(--hd)
   if [[ $mode == decoder-reference || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
-  if [[ $mode == decoder-companions || $mode == wider-playback ]]; then hd_options+=(--companion-probe); fi
+  if [[ $mode == decoder-companions || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
   sha256sum "$test_assets/hd/"*.mp4
 fi
@@ -144,6 +145,12 @@ if [[ $mode == wider-reuse || $mode == wider-playback ]]; then
 else
   # The extra tests depend on observation hooks installed only in Wider mode.
   sed '/^\/\/ GA_CLOUD_WIDER_ONLY/,$d' "$kit/CloudPictureProbeTest.kt" >"$test_source"
+fi
+if [[ $mode == stack-flow ]]; then
+  python3 -B "$kit/make_fixtures.py" --prepare-stack-flow "$scratch"
+  sha256sum "$(dirname -- "$test_source")/CloudStackPictureFlowTest.kt" \
+    "$test_assets/stack-flow/"*.mp4 >"$scratch/stack-inputs.sha256"
+  sha256sum "$scratch/picture-review-guard.patch" "$scratch/picture-live-transport.patch"
 fi
 sha256sum "$test_assets/"*.mp4
 
@@ -210,6 +217,48 @@ run_test smoke 'OK (2 tests)' -e class \
   "$probe#quickFindsKnownOffsetAndRejectsUnrelated,$probe#widerFindsKnownOffsetOutsideQuick"
 "$adb" -s "$serial" logcat -d -s 'GA-CloudPicture:I' 'GA-StackPictureDecode:I'
 echo "SYNTHETIC_CLOUD_SMOKE_PASS (not the owned A55 and not an optimized APK verification)"
+
+if [[ $mode == stack-flow ]]; then
+  stack_test='com.local.listentomusic.playback.CloudStackPictureFlowTest#pictureScanKeepsVideoMovingAndAppliesOnlyTheReviewedOffset'
+  stack_log() {
+    "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudStackFlow:I' | tr -d '\r' | tee "$scratch/stack-flow.log"
+  }
+  "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+  if timeout 240s "$adb" -s "$serial" shell am instrument -w -e gaCloudPicture generated-only \
+    -e class "$stack_test" "$component" | tr -d '\r' | tee "$scratch/stack-baseline.txt"; then
+    :
+  else
+    status=$?
+    [[ $status == 1 ]]
+  fi
+  grep -Fq 'java.lang.AssertionError: Picture scan paused Stack playback' "$scratch/stack-baseline.txt"
+  grep -Eq 'Tests run: 1, +Failures: 1' "$scratch/stack-baseline.txt"
+  stack_log
+  python3 -B "$kit/make_fixtures.py" --verify-stack-flow baseline "$scratch/stack-flow.log"
+
+  controller='greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt'
+  screen='greater-art/app/src/main/java/com/local/listentomusic/ui/StackScreen.kt'
+  git -C "$source_root" apply --recount --directory="$(dirname -- "$controller")" "$scratch/picture-review-guard.patch"
+  git -C "$source_root" apply --recount "$scratch/picture-live-transport.patch"
+  [[ $(git -C "$source_root" diff --name-only) == "$controller"$'\n'"$screen" ]]
+  sha256sum --check "$scratch/stack-inputs.sha256"
+  sha256sum "$source_root/$controller" "$source_root/$screen"
+  (
+    cd "$android_project"
+    bash ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
+  )
+  "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+  "$adb" -s "$serial" install -r "$apk"
+  "$adb" -s "$serial" install -r "$test_apk"
+  if ! run_test stack-candidate 'OK (1 test)' -e class "$stack_test"; then
+    "$adb" -s "$serial" logcat -d -s 'GA-CloudStackFlow:I' 'GA-StackPictureDecode:I'
+    exit 6
+  fi
+  stack_log
+  python3 -B "$kit/make_fixtures.py" --verify-stack-flow candidate "$scratch/stack-flow.log"
+  echo "STACK_FLOW_PLAYBACK_PASS (synthetic debug flow, not the owned A55)"
+  exit 0
+fi
 
 if [[ $worker_load != off ]]; then
   for pair in 1 2 3 4 5; do

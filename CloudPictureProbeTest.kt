@@ -946,3 +946,292 @@ diff --git a/StackAlignmentController.kt b/StackAlignmentController.kt
 +        mutable.value = initial
          job = scope.launch {
 GA_REVIEW_PATCH_END */
+
+/* GA_STACK_FLOW_TEST_BEGIN
+package com.local.listentomusic.playback
+
+import android.content.ComponentName
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.PixelCopy
+import android.view.SurfaceView
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import androidx.test.platform.app.InstrumentationRegistry
+import com.local.listentomusic.data.AppLanguage
+import com.local.listentomusic.data.OfflineAnalysisBudget
+import com.local.listentomusic.model.MediaFile
+import com.local.listentomusic.model.MediaKind
+import com.local.listentomusic.ui.StackScreen
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import org.junit.Rule
+import org.junit.Test
+
+/** Synthetic files in an isolated APK, real Stack controls and real PlaybackService. */
+@androidx.annotation.OptIn(UnstableApi::class)
+class CloudStackPictureFlowTest {
+    @get:Rule val compose = createComposeRule()
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private val context get() = instrumentation.targetContext
+    private val owned = mutableListOf<File>()
+    private lateinit var surface: SurfaceView
+
+    @Test fun pictureScanKeepsVideoMovingAndAppliesOnlyTheReviewedOffset() {
+        check(InstrumentationRegistry.getArguments().getString("gaCloudPicture") == "generated-only")
+        check(Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64" && Build.VERSION.SDK_INT == 36)
+        val primary = fixture("reference.mp4", 72_000)
+        val copy = fixture("shift-500ms.mp4", 72_500)
+        val files = listOf(primary, copy)
+        val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+        val controller = MediaController.Builder(context, token).buildAsync().get(15, TimeUnit.SECONDS)
+        val watch = AtomicBoolean(false)
+        val paused = AtomicInteger(0)
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (watch.get() && !isPlaying) paused.incrementAndGet()
+            }
+        }
+        try {
+            compose.setContent {
+                MaterialTheme {
+                    Column(Modifier.fillMaxSize()) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxWidth().height(132.dp),
+                            factory = {
+                                PlayerView(it).apply {
+                                    useController = false
+                                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    player = controller
+                                    surface = requireNotNull(videoSurfaceView as? SurfaceView)
+                                }
+                            },
+                        )
+                        StackScreen(files, AppLanguage.ENGLISH, PaddingValues(), primary.path, emptyList(),
+                            onLoadThumbnail = { null }, savedStacks = emptyList(),
+                            onSaveStack = { _, _, _, _, _ -> }, onDeleteStack = {},
+                            onLocateStackFile = { _, _, _ -> false }, onOpenPlayer = {})
+                    }
+                }
+            }
+            onMain {
+                controller.addListener(listener)
+                check(StackPlayback.start(files)) { "The real Stack service did not start" }
+            }
+            awaitPlaying(controller, primary)
+            Thread.sleep(500)
+            sampleFrame()
+            val owner = Any()
+            lockDecoder(owner)
+            watch.set(true)
+            val queuedMoved: Boolean
+            val startMs = SystemClock.elapsedRealtime()
+            try {
+                compose.onNodeWithText("Align by picture").performClick()
+                await("Picture entered analysis") { StackAlignmentController.state.value.running }
+                queuedMoved = movingFramePair(controller)
+            } finally {
+                OfflineAnalysisBudget.mutex.unlock(owner)
+            }
+            val decodingMoved = movingFramePair(controller)
+            check(StackAlignmentController.state.value.running) { "Could not observe real decoding during the scan" }
+            await("Picture completed", 48_000) { !StackAlignmentController.state.value.running }
+            watch.set(false)
+            val elapsed = SystemClock.elapsedRealtime() - startMs
+            val review = StackAlignmentController.state.value
+            check(!review.failed && !review.quickPictureTimedOut && review.pictureFailures.isEmpty()) {
+                "No usable picture result: failed=${review.failed} timeout=${review.quickPictureTimedOut} failures=${review.pictureFailures.values}"
+            }
+            check(review.proposal.keys == setOf(copy.path))
+            check(kotlin.math.abs(requireNotNull(review.proposal[copy.path]).offsetUs - 500_000.0) <= 2_000.0)
+            awaitPlaying(controller, primary)
+            compose.onNodeWithText("Review offsets").performClick()
+            compose.onNodeWithTag("STACK_ALIGNMENT_APPLY").performClick()
+            await("Reviewed timing applied") { StackAlignmentController.state.value.applied }
+            val applied = requireNotNull(StackPlayback.state.value.slots.single { it.file.path == copy.path }.alignmentOffsetUs)
+            check(kotlin.math.abs(applied - 500_000.0) <= 2_000.0)
+            awaitPlaying(controller, primary)
+
+            cancelAtDecoderGate("Align by sound") {
+                await("Sound alignment still pauses playback", 5_000) { !onMain { controller.isPlaying } }
+            }
+            awaitPlaying(controller, primary)
+            var pictureCancelPlaying = false
+            cancelAtDecoderGate("Align by picture") {
+                pictureCancelPlaying = onMain { controller.isPlaying }
+            }
+            awaitPlaying(controller, primary)
+            check(StackPlayback.state.value.slots.single { it.file.path == copy.path }.alignmentOffsetUs == applied)
+            Log.i("GA-CloudStackFlow", "STACK_FLOW_RECEIPT pid=${android.os.Process.myPid()} " +
+                "queuedVideo=$queuedMoved decodeVideo=$decodingMoved pauseEvents=${paused.get()} " +
+                "appliedUs=$applied sourceWidth=1920 sourceHeight=1080 soundPauseCancel=true " +
+                "pictureCancel=true pictureCancelPlaying=$pictureCancelPlaying elapsedWithGateMs=$elapsed")
+            if (!queuedMoved || !decodingMoved || paused.get() != 0 || !pictureCancelPlaying)
+                throw AssertionError("Picture scan paused Stack playback")
+        } finally {
+            watch.set(false)
+            onMain {
+                controller.removeListener(listener)
+                StackAlignmentController.cancel()
+                StackPlayback.stop()
+                controller.release()
+            }
+            context.stopService(Intent(context, PlaybackService::class.java))
+            for (file in owned) check(file.delete())
+        }
+    }
+
+    private fun cancelAtDecoderGate(label: String, checkState: () -> Unit) {
+        val owner = Any()
+        lockDecoder(owner)
+        try {
+            compose.onNodeWithText(label).performClick()
+            await("$label can be cancelled") { StackAlignmentController.state.value.running }
+            checkState()
+            compose.onNodeWithText("Cancel", ignoreCase = true).performClick()
+            await("$label cancelled") { !StackAlignmentController.state.value.running }
+        } finally {
+            OfflineAnalysisBudget.mutex.unlock(owner)
+        }
+    }
+
+    private fun lockDecoder(owner: Any) {
+        val end = SystemClock.elapsedRealtime() + 8_000
+        while (!OfflineAnalysisBudget.mutex.tryLock(owner)) {
+            check(SystemClock.elapsedRealtime() < end) { "Decoder gate busy before the test" }
+            Thread.sleep(50)
+        }
+    }
+
+    private fun awaitPlaying(player: MediaController, primary: MediaFile) {
+        await("Two real Stack players and the full-resolution primary") {
+            val stack = StackPlayback.state.value
+            stack.runningTracks == 2 && stack.slots.none { it.error != null } &&
+                onMain { player.isPlaying && player.currentMediaItem?.mediaId == primary.path &&
+                    player.videoSize.width == 1920 && player.videoSize.height == 1080 }
+        }
+    }
+
+    private fun movingFramePair(player: MediaController): Boolean {
+        if (!onMain { player.isPlaying }) return false
+        val at = onMain { player.currentPosition }
+        val first = sampleFrame()
+        Thread.sleep(650)
+        if (!onMain { player.isPlaying && player.currentPosition > at + 200 }) return false
+        return !first.contentEquals(sampleFrame())
+    }
+
+    private fun sampleFrame(): IntArray {
+        val buffer = Bitmap.createBitmap(16, 9, Bitmap.Config.ARGB_8888)
+        try {
+            val finished = CountDownLatch(1)
+            val status = AtomicInteger(-1)
+            onMain {
+                PixelCopy.request(surface, buffer, { result ->
+                    status.set(result)
+                    finished.countDown()
+                }, Handler(Looper.getMainLooper()))
+            }
+            check(finished.await(4, TimeUnit.SECONDS) && status.get() == PixelCopy.SUCCESS) {
+                "Could not copy a rendered native video frame (status=${status.get()})"
+            }
+            val pixels = IntArray(16 * 9)
+            buffer.getPixels(pixels, 0, 16, 0, 0, 16, 9)
+            check(pixels.any { (it and 0xFFFFFF) > 0x101010 }) { "Only a black video frame was observed" }
+            return pixels
+        } finally {
+            buffer.recycle()
+        }
+    }
+
+    private fun fixture(name: String, durationMs: Long): MediaFile {
+        val file = File.createTempFile("ga-stack-flow-", ".mp4", context.cacheDir)
+        owned += file
+        instrumentation.context.assets.open("ga-cloud-picture/stack-flow/$name").use { input ->
+            file.outputStream().use { output -> input.copyTo(output) }
+        }
+        return MediaFile(file.path, name, durationMs, file.length(), file.lastModified(), MediaKind.VIDEO)
+    }
+
+    private fun <T> onMain(block: () -> T): T {
+        val task = FutureTask(block)
+        instrumentation.runOnMainSync(task)
+        return task.get(5, TimeUnit.SECONDS)
+    }
+
+    private fun await(label: String, timeoutMs: Long = 15_000, ready: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (!ready()) {
+            check(SystemClock.elapsedRealtime() < deadline) { "Timed out: $label" }
+            Thread.sleep(50)
+        }
+    }
+}
+GA_STACK_FLOW_TEST_END */
+
+/* GA_STACK_FLOW_PATCH_BEGIN
+diff --git a/greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt b/greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt
+--- a/greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt
++++ b/greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt
+@@ -93,6 +93,7 @@ object StackAlignmentController {
+         }
+         if (companions.isEmpty()) return
+-        if (snapshot.playing) StackPlayback.pause()
++        val resumeAfterScan = snapshot.playing && method == StackAlignmentMethod.SOUND
++        if (resumeAfterScan) StackPlayback.pause()
+         val intent = StackPlayback.transportRevision
+         val initial = StackAlignmentProgress(running = true, total = companions.size,
+@@ -144,7 +145,7 @@ object StackAlignmentController {
+                 mutable.value = mutable.value.copy(running = false, failed = true)
+             } finally {
+-                if (snapshot.playing && unchanged() && StackPlayback.transportRevision == intent) StackPlayback.play()
++                if (resumeAfterScan && unchanged() && StackPlayback.transportRevision == intent) StackPlayback.play()
+                 mutable.value = mutable.value.copy(running = false)
+                 job = null
+             }
+diff --git a/greater-art/app/src/main/java/com/local/listentomusic/ui/StackScreen.kt b/greater-art/app/src/main/java/com/local/listentomusic/ui/StackScreen.kt
+--- a/greater-art/app/src/main/java/com/local/listentomusic/ui/StackScreen.kt
++++ b/greater-art/app/src/main/java/com/local/listentomusic/ui/StackScreen.kt
+@@ -83,7 +83,7 @@ fun StackScreen(
+     val session by StackPlayback.state.collectAsStateWithLifecycle()
+     val context = LocalContext.current.applicationContext
+     val alignmentState by StackAlignmentController.state.collectAsStateWithLifecycle()
+-    val alignment = if (alignmentState.primaryPath == session.primaryPath && alignmentState.paths == session.slots.map { it.file.path })
++    val alignment = if (alignmentState.belongsTo(session))
+         alignmentState else com.local.listentomusic.playback.StackAlignmentProgress()
+     val pictureMode = alignment.method == StackAlignmentMethod.PICTURE
+@@ -278,7 +278,7 @@ fun StackScreen(
+                     }
+                 }
+             }
+-            if (alignProgress != null) Text(
++            if (alignProgress != null && !pictureMode) Text(
+                 uiText(language, "Playback resumes after analysis", "分析後繼續播放"),
+                 Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+GA_STACK_FLOW_PATCH_END */

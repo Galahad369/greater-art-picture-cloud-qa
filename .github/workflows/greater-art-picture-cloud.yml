@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Synthetic picture checks, Wider frame reuse, or stale picture review
+        description: Synthetic picture checks, Wider reuse, picture review, or live Stack flow
         type: choice
         options:
           - smoke
@@ -15,6 +15,7 @@ on:
           - wider-reuse
           - wider-playback
           - review-freshness
+          - stack-flow
         default: smoke
 
 permissions:
