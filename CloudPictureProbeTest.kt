@@ -386,7 +386,12 @@ class CloudPictureProbeTest {
             var result: Counts? = null
             requireNotNull(host).onActivity {
                 val exo = requireNotNull(player)
-                check(exo.isPlaying && exo.playerError == null) { "Playback stopped during the measurement" }
+                check(exo.isPlaying && exo.playerError == null) {
+                    "Playback stopped during the measurement: state=${exo.playbackState} " +
+                        "positionMs=${exo.currentPosition} durationMs=${exo.duration} " +
+                        "playWhenReady=${exo.playWhenReady} suppression=${exo.playbackSuppressionReason} " +
+                        "error=${exo.playerError?.errorCodeName}"
+                }
                 val format = requireNotNull(exo.videoFormat)
                 check(format.width == 1920 && format.height == 1080) { "Playback changed the source video size" }
                 val decoder = requireNotNull(exo.videoDecoderCounters)
@@ -566,7 +571,7 @@ class CloudWiderReuseProbeTest {
             assertEquals("Only completed windows can be reused", failure.message)
         }
 
-        val playback = if (hd) CloudPictureProbeTest.PlaybackProbe(fixture("hd/playback.mp4", 72_000)) else null
+        val playback = if (hd) CloudPictureProbeTest.PlaybackProbe(fixture("hd/wider-partial-playback.mp4", 288_000)) else null
         val receipt = try {
             playback?.start()
             val before = playback?.snapshot()

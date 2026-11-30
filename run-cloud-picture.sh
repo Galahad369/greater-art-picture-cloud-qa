@@ -134,6 +134,7 @@ if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decode
   hd_options=(--hd)
   if [[ $mode == decoder-reference || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
   if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-partial || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
+  if [[ $mode == wider-partial ]]; then hd_options+=(--extend-wider-playback); fi
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
   sha256sum "$test_assets/hd/"*.mp4
 fi

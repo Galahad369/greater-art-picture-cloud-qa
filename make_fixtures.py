@@ -274,7 +274,7 @@ def verify_conflict(reference, edited):
               f"grey_difference={difference[expected]:.2f}; other two offsets excluded")
 
 
-def generate_playback(out, profile):
+def generate_playback(out, profile, extend=False):
     width, height, seconds = profile
     playback = out / "playback.mp4"
     subprocess.run([
@@ -285,6 +285,24 @@ def generate_playback(out, profile):
     ], check=True, timeout=180)
     check_video(playback, FPS * seconds, profile)
     print("playback.mp4: verified independent 1080p motion fixture")
+    if extend:
+        # One trial keeps the same native player through two full comparisons.
+        # Keep it fed for the entire 240 s test limit without replay seeks.
+        extended = out / "wider-partial-playback.mp4"
+        copies = 4
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-n", "-stream_loop", str(copies - 1),
+            "-i", str(playback), "-map", "0:v:0", "-c:v", "copy", "-movflags", "+faststart", str(extended),
+        ], check=True, timeout=30)
+        count = FPS * seconds
+        check_video(extended, count * copies, profile)
+        hashes = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
+                  "-show_data_hash", "sha256", "-show_entries", "packet=data_hash", "-of", "csv=p=0"]
+        original = subprocess.check_output([*hashes, str(playback)], timeout=20).splitlines()
+        repeated = subprocess.check_output([*hashes, str(extended)], timeout=20).splitlines()
+        if len(original) != count or repeated != original * copies:
+            raise ValueError("Extending playback changed the original coded pictures")
+        print(f"WIDER_PARTIAL_PLAYBACK=VERIFIED seconds={seconds * copies} packets={len(repeated)} identical_copies={copies}")
 
 
 def generate_wider_fixtures(out):
@@ -804,6 +822,7 @@ def main():
     parser.add_argument("--hd", action="store_true", help="Use the 1080p active-playback profile")
     parser.add_argument("--reference-only", action="store_true", help="Only generate the 1080p reference and motion video")
     parser.add_argument("--companion-probe", action="store_true", help="Generate the +500 ms and conflicting-cut companions")
+    parser.add_argument("--extend-wider-playback", action="store_true", help="Keep the native player fed throughout the interrupted-Wider test")
     parser.add_argument("--wider-fixtures", action="store_true", help="Generate the 60 fps off-phase Wider control")
     parser.add_argument("--overlay-wider", action="store_true", help="Instrument the disposable decoder for raw frame parity")
     parser.add_argument("--prepare-review", action="store_true", help="Stage the pinned synthetic Apply test and patch")
@@ -871,6 +890,8 @@ def main():
         parser.error("Reference/companion route fixtures require --hd")
     if args.reference_only and args.companion_probe:
         parser.error("Choose either reference-only or companion-probe")
+    if args.extend_wider_playback and not (args.hd and args.companion_probe):
+        parser.error("Extended Wider playback requires the HD companion fixture")
     out = args.directory
     out.mkdir()
 
@@ -902,7 +923,7 @@ def main():
         edited = out / "edited-offsets.mp4"
         encode(edited, conflicting_pictures(source), profile)
         verify_conflict(decoded, decode_checked(edited, source_frames, profile))
-        generate_playback(out, profile)
+        generate_playback(out, profile, extend=args.extend_wider_playback)
         return
 
     encode(out / "unrelated.mp4", pictures(seed=4419, count=source_frames), profile)
