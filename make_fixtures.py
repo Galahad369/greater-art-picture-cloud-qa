@@ -15,6 +15,7 @@ SIDE = 16
 GRID = SIDE * SIDE
 DELAYED = {"shift-500ms.mp4": FPS // 2, "shift-27s.mp4": FPS * 27}
 WORKER_DELAYS = {"shift-250ms.mp4": FPS // 4, "shift-1000ms.mp4": FPS, "shift-1500ms.mp4": FPS * 3 // 2}
+EDIT_SHIFTS = (FPS // 2, -3 * FPS // 4, 5 * FPS // 4)
 
 
 def pictures(seed, count):
@@ -135,21 +136,32 @@ def compare_workers(log, hd):
             print_playback(arm, f"workers={workers}")
 
 
-def compare_routes(log, pairs):
-    rows = bench_rows(log)
+def compare_routes(log, pairs, case="reference"):
+    all_rows = bench_rows(log)
+    rows = [row for row in all_rows if row.get("case", "reference") == case]
+    retained = 576 if case == "reference" else 864
     wanted = [(pair, route) for pair in range(1, pairs + 1)
               for route in (("local", "platform") if pair % 2 else ("platform", "local"))]
     if ([(int(row["pair"]), row["route"]) for row in rows] != wanted
-            or len({int(row["pid"]) for row in rows}) != len(wanted)):
+            or len({int(row["pid"]) for row in all_rows}) != len(all_rows)):
         raise ValueError("Missing alternating decoder arms or repeated app process")
     for row in rows:
-        label = f"pair={row['pair']} route={row['route']}"
+        label = f"case={case} pair={row['pair']} route={row['route']}"
         if row["timeout"] != "false" or not 0 < int(row["analysisMs"]) <= 45_000:
-            raise ValueError(f"45-second reference limit failed: {label}")
+            raise ValueError(f"45-second measured stage limit failed: {label}")
         if (row["failure"] != "-" or row["fallbacks"] != "0" or row["windows"] != "3"
-                or row["separate"] != "true" or row["retained"] != "576"
+                or row["separate"] != "true" or int(row["retained"]) != retained
                 or not re.fullmatch(r"[0-9a-f]{64}", row["evidence"])):
-            raise ValueError(f"Incomplete reference evidence: {label}")
+            raise ValueError(f"Incomplete picture evidence: {label}")
+        if case != "reference":
+            if (not 0 <= int(row["referenceMs"]) <= 45_000
+                    or not 0 <= int(row["scoreMs"]) <= int(row["analysisMs"])
+                    or not re.fullmatch(r"[0-9a-f]{64}", row["referenceEvidence"])):
+                raise ValueError(f"Missing or incomplete prepared reference: {label}")
+            if case == "conflicting" and row["offsetUs"] != "null":
+                raise ValueError(f"Incompatible edits must never receive an offset: {label}")
+            if case == "matched" and not abs(float(row["offsetUs"]) - 500_000.0) <= 2_000.0:
+                raise ValueError(f"Known +500 ms match moved or was rejected: {label}")
         validate_playback(row)
     arms = {route: [row for row in rows if row["route"] == route] for route in ("local", "platform")}
     codecs = {route: {row["codec"] for row in arm} for route, arm in arms.items()}
@@ -158,21 +170,62 @@ def compare_routes(log, pairs):
             or codecs["local"] == codecs["platform"]):
         raise ValueError(f"Could not compare two distinct, fixed decoder implementations: {codecs}")
     if len({row["evidence"] for row in rows}) != 1:
-        raise ValueError("Decoder routes changed reference timestamps, edges or luma; no equivalent-input speed result")
-    print(f"REFERENCE_FRAME_PARITY=PASS pairs={pairs} retained=576")
+        raise ValueError("Decoder routes changed timestamps, edges or luma; no equivalent-input speed result")
+    stage = "REFERENCE" if case == "reference" else "COMPANION"
+    if case != "reference":
+        seeds = [dict(item.split("=", 1) for item in line.split()[1:])
+                 for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("seed pid=")]
+        reference_hashes = {row["referenceEvidence"] for row in all_rows}
+        if (len(seeds) != 1 or int(seeds[0]["pid"]) in {int(row["pid"]) for row in all_rows}
+                or not 0 < int(seeds[0]["referenceMs"]) <= 45_000 or seeds[0]["frames"] != "576"
+                or reference_hashes != {seeds[0]["evidence"]}):
+            raise ValueError("Missing or changed reference seed or shared reference process")
+        if len({row["offsetUs"] for row in rows}) != 1:
+            raise ValueError("Proposed offset changed between decoder routes")
+        print(f"COMPANION_OFFSET_CHECK=PASS case={case} offset_us={rows[0]['offsetUs']}")
+    print(f"{stage}_FRAME_PARITY=PASS case={case} pairs={pairs} retained={retained}")
     if pairs == 1:
         return
     for first, second in zip(rows[::2], rows[1::2], strict=True):
         times = {row["route"]: row["analysisMs"] for row in (first, second)}
-        print(f"route_pair={first['pair']} local_ms={times['local']} platform_ms={times['platform']}")
+        print(f"route_pair={first['pair']} case={case} local_ms={times['local']} platform_ms={times['platform']}")
     medians = {}
     for route, arm in arms.items():
         times = [int(row["analysisMs"]) for row in arm]
         medians[route] = median(times)
-        print(f"route={route} codec={arm[0]['codec']} reference_median_ms={medians[route]} slowest_ms={max(times)}")
+        print(f"route={route} case={case} codec={arm[0]['codec']} {stage.lower()}_median_ms={medians[route]} slowest_ms={max(times)}")
         print_playback(arm, f"route={route}")
     reduction = 100 * (1 - medians["platform"] / medians["local"])
-    print(f"REFERENCE_ONLY_MEDIAN_REDUCTION_PCT={reduction:.2f}; not the whole Quick scan")
+    print(f"{stage}_ONLY_MEDIAN_REDUCTION_PCT={reduction:.2f}; not the whole Quick scan")
+
+
+def conflicting_pictures(source):
+    # Three long cuts contain contradictory offsets with no shared global shift.
+    # Padding handles the beginning/end and never enters the scored regions.
+    pad = 2 * FPS * GRID
+    padded = pictures(8128, 2 * FPS) + source + pictures(8129, 2 * FPS)
+    section = len(source) // 3
+    if len(source) % (3 * GRID * FPS):
+        raise ValueError("Need three equal whole-second regions")
+    return b"".join(
+        padded[pad + region * section - shift * GRID:pad + (region + 1) * section - shift * GRID]
+        for region, shift in enumerate(EDIT_SHIFTS)
+    )
+
+
+def verify_conflict(reference, edited):
+    section = len(reference) // 3
+    for region, expected in enumerate(EDIT_SHIFTS):
+        center = section * region + section // 2
+        left, right = center - 4 * FPS * GRID, center + 4 * FPS * GRID
+        difference = {
+            shift: mean_pixel_difference(reference[left:right], edited[left + shift * GRID:right + shift * GRID])
+            for shift in EDIT_SHIFTS
+        }
+        if difference[expected] > 6 or any(value < 30 for shift, value in difference.items() if shift != expected):
+            raise ValueError(f"Conflicting picture control did not retain the intended shifts: {difference}")
+        print(f"edited-offsets.mp4: region={region} offset_ms={expected * 1000 / FPS:.0f} "
+              f"grey_difference={difference[expected]:.2f}; other two offsets excluded")
 
 
 def generate_playback(out, profile):
@@ -194,17 +247,21 @@ def main():
     parser.add_argument("--workers", action="store_true", help="Generate three extra related videos for worker testing")
     parser.add_argument("--compare-workers", action="store_true", help="Compare the ten records in a benchmark log")
     parser.add_argument("--compare-routes", type=int, choices=[1, 5], help="Qualify one decoder pair or compare five")
+    parser.add_argument("--route-case", choices=["reference", "matched", "conflicting"], default="reference")
     parser.add_argument("--hd", action="store_true", help="Use the 1080p active-playback profile")
     parser.add_argument("--reference-only", action="store_true", help="Only generate the 1080p reference and motion video")
+    parser.add_argument("--companion-probe", action="store_true", help="Generate the +500 ms and conflicting-cut companions")
     args = parser.parse_args()
     if args.compare_workers:
         compare_workers(args.directory, args.hd)
         return
     if args.compare_routes:
-        compare_routes(args.directory, args.compare_routes)
+        compare_routes(args.directory, args.compare_routes, args.route_case)
         return
-    if args.reference_only and not args.hd:
-        parser.error("--reference-only requires --hd")
+    if (args.reference_only or args.companion_probe) and not args.hd:
+        parser.error("Reference/companion route fixtures require --hd")
+    if args.reference_only and args.companion_probe:
+        parser.error("Choose either reference-only or companion-probe")
     out = args.directory
     out.mkdir()
 
@@ -221,6 +278,8 @@ def main():
     delays = DELAYED | WORKER_DELAYS if args.workers or args.hd else DELAYED
     if args.hd:
         delays = {name: shift for name, shift in delays.items() if name != "shift-27s.mp4"}
+    if args.companion_probe:
+        delays = {"shift-500ms.mp4": DELAYED["shift-500ms.mp4"]}
     for i, (name, delay) in enumerate(delays.items()):
         encode(out / name, pictures(seed=6043 + i, count=delay) + source, profile)
         copied = decode_checked(out / name, source_frames + delay, profile)
@@ -229,6 +288,13 @@ def main():
         if correct > 6 or wrong < 30:
             raise ValueError(f"{name}: fixture check failed (correct={correct:.2f}, wrong={wrong:.2f})")
         print(f"{name}: {delay / FPS:.3f}s shift, correct/wrong pixel difference={correct:.2f}/{wrong:.2f}")
+
+    if args.companion_probe:
+        edited = out / "edited-offsets.mp4"
+        encode(edited, conflicting_pictures(source), profile)
+        verify_conflict(decoded, decode_checked(edited, source_frames, profile))
+        generate_playback(out, profile)
+        return
 
     encode(out / "unrelated.mp4", pictures(seed=4419, count=source_frames), profile)
     unrelated = decode_checked(out / "unrelated.mp4", source_frames, profile)

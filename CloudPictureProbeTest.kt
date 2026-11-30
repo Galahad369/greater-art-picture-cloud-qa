@@ -26,6 +26,8 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.local.listentomusic.model.MediaFile
 import com.local.listentomusic.model.MediaKind
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.nio.ByteBuffer
@@ -59,6 +61,7 @@ import org.junit.Test
 class CloudPictureProbeTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val files = mutableListOf<File>()
+    private val referenceSeed get() = File(instrumentation.targetContext.cacheDir, "ga-generated-companion-ref.v1")
 
     @Before fun requireSyntheticEmulator() {
         assertEquals("generated-only", InstrumentationRegistry.getArguments().getString("gaCloudPicture"))
@@ -105,12 +108,69 @@ class CloudPictureProbeTest {
         }
     }
 
-    @Test fun referenceDecoderProbe(): Unit = runBlocking {
+    @Test fun prepareCompanionReference(): Unit = runBlocking {
+        val reference = fixture("hd/reference.mp4", 72_000)
+        val start = SystemClock.elapsedRealtime()
+        val read = withTimeout(45_000L) {
+            StackPictureAlign(instrumentation.targetContext)
+                .readSamples(reference, StackPictureSearch.QUICK, allowLocalAvc = false)
+        }
+        val elapsed = SystemClock.elapsedRealtime() - start
+        val samples = (read as? StackPictureReadResult.Ready)?.samples ?: error("Could not read the reference: $read")
+        check(samples.windows.size == 3 && samples.frames.size == 576 && samples.fallbackWindows.isEmpty())
+        val digest = fingerprint(samples, includeCodecs = false)
+        check(referenceSeed.createNewFile()) { "Do not reuse an old reference seed" }
+        DataOutputStream(referenceSeed.outputStream().buffered()).use { output ->
+            output.writeUTF(digest)
+            for (window in samples.windows) {
+                output.writeLong(window.startUs)
+                output.writeLong(window.endUs)
+            }
+            for (frame in samples.frames) {
+                output.writeLong(frame.timeUs)
+                output.writeLong(frame.edges)
+                for (pixel in frame.pixels) output.writeFloat(pixel)
+            }
+        }
+        Log.i("GA-CloudRouteBench", "seed pid=${Process.myPid()} referenceMs=$elapsed frames=576 " +
+            "codec=${samples.decoderNames.single()} evidence=$digest")
+    }
+
+    @Test fun decoderRouteProbe(): Unit = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val route = requireNotNull(args.getString("gaDecoderRoute"))
         val pair = requireNotNull(args.getString("gaRoutePair")).toInt()
+        val case = requireNotNull(args.getString("gaRouteCase"))
         require((route == "local" || route == "platform") && pair in 1..5)
-        val reference = fixture("hd/reference.mp4", 72_000)
+        val input = when (case) {
+            "reference" -> fixture("hd/reference.mp4", 72_000)
+            "matched" -> fixture("hd/shift-500ms.mp4", 72_500)
+            "conflicting" -> fixture("hd/edited-offsets.mp4", 72_000)
+            else -> error("Unknown synthetic case")
+        }
+        val engine = StackPictureAlign(instrumentation.targetContext)
+        // Load identical reference evidence from the separate seed process.
+        // No analysis decoder is open in either trial before the clock starts.
+        val prepareStart = SystemClock.elapsedRealtime()
+        val prepared = if (case == "reference") null else withTimeout(45_000L) {
+            val samples = DataInputStream(referenceSeed.inputStream().buffered()).use { seed ->
+                val digest = seed.readUTF()
+                val windows = List(3) { StackPictureWindow(seed.readLong(), seed.readLong()) }
+                val frames = List(576) {
+                    val pts = seed.readLong()
+                    val edges = seed.readLong()
+                    StackPictureFrame(pts, FloatArray(STACK_PICTURE_GRID * STACK_PICTURE_GRID) { seed.readFloat() }, edges)
+                }
+                check(seed.read() == -1)
+                StackPictureSamples(windows, frames, emptySet(), emptySet()).also {
+                    check(fingerprint(it, includeCodecs = false) == digest) { "Reference seed changed" }
+                }
+            }
+            val context = currentCoroutineContext()
+            samples to requireNotNull(prepareStackPictureReference(samples.frames) { context.ensureActive() })
+        }
+        val referenceMs = if (prepared == null) 0L else SystemClock.elapsedRealtime() - prepareStart
+        val referenceEvidence = prepared?.first?.let { fingerprint(it, includeCodecs = false) } ?: "-"
         val playback = PlaybackProbe(fixture("hd/playback.mp4", 72_000))
         try {
             playback.start()
@@ -118,13 +178,22 @@ class CloudPictureProbeTest {
             val idleStart = playback.snapshot()
             delay(2_000)
             val idleEnd = playback.snapshot()
-            Log.i("GA-CloudRouteBench", "begin pair=$pair route=$route")
+            Log.i("GA-CloudRouteBench", "begin pair=$pair route=$route case=$case")
             val start = SystemClock.elapsedRealtime()
-            // Exact production reference windows and reader; only the existing
-            // analysis decoder preference changes. Playback is unchanged.
+            var scoreMs = 0L
+            var offsetUs: Double? = null
             val read = withTimeoutOrNull(45_000L) {
-                StackPictureAlign(instrumentation.targetContext)
-                    .readSamples(reference, StackPictureSearch.QUICK, allowLocalAvc = route == "local")
+                val result = engine.readSamples(input, StackPictureSearch.QUICK, prepared?.first?.windows,
+                    allowLocalAvc = route == "local")
+                if (prepared != null && result is StackPictureReadResult.Ready) {
+                    val scoring = SystemClock.elapsedRealtime()
+                    val context = currentCoroutineContext()
+                    offsetUs = estimateStackPictureOffset(prepared.second, result.samples.frames, StackPictureSearch.QUICK) {
+                        context.ensureActive()
+                    }?.takeIf { it.confident }?.offsetUs
+                    scoreMs = SystemClock.elapsedRealtime() - scoring
+                }
+                result
             }
             val elapsed = SystemClock.elapsedRealtime() - start
             val after = playback.snapshot()
@@ -135,7 +204,8 @@ class CloudPictureProbeTest {
             // Report a timeout for the comparator to reject, not as a match
             // or reason to skip the other arm of the first pair.
             Log.i("GA-CloudRouteBench",
-                "pair=$pair route=$route pid=${Process.myPid()} analysisMs=$elapsed timeout=${read == null} " +
+                "pair=$pair route=$route case=$case pid=${Process.myPid()} analysisMs=$elapsed timeout=${read == null} " +
+                    "referenceMs=$referenceMs scoreMs=$scoreMs offsetUs=$offsetUs referenceEvidence=$referenceEvidence " +
                     "failure=${(read as? StackPictureReadResult.Failed)?.reason ?: "-"} " +
                     "codec=$codecs fallbacks=${samples?.fallbackWindows?.size ?: -1} " +
                     "windows=${samples?.windows?.size ?: 0} separate=$separate " +

@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Synthetic smoke, worker trials, or 1080p reference decoder comparison
+        description: Synthetic smoke, worker trials, or 1080p reference and companion decoder comparisons
         type: choice
         options:
           - smoke
           - workers
           - workers-hd
           - decoder-reference
+          - decoder-companions
         default: smoke
 
 permissions:

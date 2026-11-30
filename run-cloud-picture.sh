@@ -20,11 +20,13 @@ test_apk="$android_project/app/build/outputs/apk/androidTest/debug/app-debug-and
 component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
+route_cases=()
 case "$mode" in
   smoke) fixture_options=(); worker_load=off ;;
   workers) fixture_options=(--workers); worker_load=idle ;;
   workers-hd) fixture_options=(); worker_load=hd-playback ;;
-  decoder-reference) fixture_options=(); worker_load=off ;;
+  decoder-reference) fixture_options=(); worker_load=off; route_cases=(reference) ;;
+  decoder-companions) fixture_options=(); worker_load=off; route_cases=(conflicting matched) ;;
   *) echo "Unsupported probe mode." >&2; exit 2 ;;
 esac
 
@@ -87,9 +89,10 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || $mode == decoder-reference ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 ]]; then
   hd_options=(--hd)
   if [[ $mode == decoder-reference ]]; then hd_options+=(--reference-only); fi
+  if [[ $mode == decoder-companions ]]; then hd_options+=(--companion-probe); fi
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
   sha256sum "$test_assets/hd/"*.mp4
 fi
@@ -171,26 +174,36 @@ if [[ $worker_load != off ]]; then
   python3 -B "$kit/make_fixtures.py" "${compare_options[@]}" "$scratch/workers.log"
 fi
 
-if [[ $mode == decoder-reference ]]; then
+if (( ${#route_cases[@]} )); then
   read_routes() {
     "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudRouteBench:I' | tr -d '\r' | tee "$scratch/routes.log"
   }
-  for pair in 1 2 3 4 5; do
-    if (( pair % 2 )); then order=(local platform); else order=(platform local); fi
-    for route in "${order[@]}"; do
-      "$adb" -s "$serial" shell am force-stop com.local.listentomusic
-      if ! run_test "ref-$pair-$route" 'OK (1 test)' -e class "$probe#referenceDecoderProbe" \
-        -e gaRoutePair "$pair" -e gaDecoderRoute "$route"; then
-        "$adb" -s "$serial" logcat -d -s 'GA-CloudRouteBench:I' 'GA-StackPictureDecode:I'
-        exit 6
+  if [[ $mode == decoder-companions ]]; then
+    "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+    run_test seed 'OK (1 test)' -e class "$probe#prepareCompanionReference"
+  fi
+  for route_case in "${route_cases[@]}"; do
+    trial_count=5
+    if [[ $route_case == conflicting ]]; then trial_count=1; fi
+    for ((pair=1; pair<=trial_count; pair++)); do
+      if (( pair % 2 )); then order=(local platform); else order=(platform local); fi
+      for route in "${order[@]}"; do
+        "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+        if ! run_test "$route_case-$pair-$route" 'OK (1 test)' -e class "$probe#decoderRouteProbe" \
+          -e gaRoutePair "$pair" -e gaDecoderRoute "$route" -e gaRouteCase "$route_case"; then
+          "$adb" -s "$serial" logcat -d -s 'GA-CloudRouteBench:I' 'GA-StackPictureDecode:I'
+          exit 6
+        fi
+      done
+      if (( pair == 1 )); then
+        # Run both arms, then qualify the evidence before repeating.
+        read_routes
+        python3 -B "$kit/make_fixtures.py" --compare-routes 1 --route-case "$route_case" "$scratch/routes.log"
       fi
     done
-    if (( pair == 1 )); then
-      # Run both arms, but do not spend four more pairs on a non-equivalent comparison.
+    if (( trial_count > 1 )); then
       read_routes
-      python3 -B "$kit/make_fixtures.py" --compare-routes 1 "$scratch/routes.log"
+      python3 -B "$kit/make_fixtures.py" --compare-routes "$trial_count" --route-case "$route_case" "$scratch/routes.log"
     fi
   done
-  read_routes
-  python3 -B "$kit/make_fixtures.py" --compare-routes 5 "$scratch/routes.log"
 fi
