@@ -992,7 +992,125 @@ private class CloudStackImageReader(width: Int, height: Int) : AutoCloseable {
 """
 
 
-def prepare_complete_quick(decoder, image_reader=False, platform_workers=False, stage_profile=False):
+def quick_callback_source(source, types):
+    """Change buffer delivery only; both arms use the pinned extractor and sampler."""
+    def replace(before, after):
+        nonlocal source
+        if source.count(before) != 1:
+            raise ValueError(f"Callback overlay cannot bind {before.splitlines()[0]}")
+        source = source.replace(before, after)
+
+    replace("import android.os.Build\n", """import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import kotlinx.coroutines.android.asCoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
+import java.security.MessageDigest
+""")
+    replace("    data class Result(val matches:", """    internal var cloudUseCallbacks = false
+    internal var cloudCallbackTrace: CloudCallbackTrace? = null
+
+    data class Result(val matches:""")
+    replace("        var codec: MediaCodec? = null\n", """        var codec: MediaCodec? = null
+        var delivery: CloudCallbackDelivery? = null
+""")
+    replace("                codec = decoder\n                decoder.configure", """                codec = decoder
+                delivery?.close()
+                delivery = if (cloudUseCallbacks && search == StackPictureSearch.QUICK) CloudCallbackDelivery() else null
+                delivery?.let { decoder.setCallback(it, it.handler) }
+                decoder.configure""")
+    replace("                    if (attempts > 0 && !fresh) decoder.flush()", """                    if (attempts > 0 && !fresh) {
+                        val events = delivery
+                        if (events == null) decoder.flush() else events.restart(decoder)
+                    }""")
+    replace("windowFrames, batchBuffers = useLocal)", "windowFrames, batchBuffers = useLocal, delivery = delivery)")
+    replace("try { codec?.release() } finally { extractor.release() }", """try { codec?.release() } finally {
+                try { delivery?.close() } finally { extractor.release() }
+            }""")
+    replace("        batchBuffers: Boolean,\n    ): Boolean {", """        batchBuffers: Boolean,
+        delivery: CloudCallbackDelivery?,
+    ): Boolean {
+        val trace = cloudCallbackTrace
+        if (trace != null) trace.windows++""")
+    replace("""        fun feedInput(waitUs: Long): Boolean {
+            analysisContext.ensureActive()
+            val index = decoder.dequeueInputBuffer(waitUs)
+            if (index < 0) return false
+""", """        fun feedInput(index: Int): Boolean {
+            analysisContext.ensureActive()
+""")
+    replace("""            if (!inputDone) {
+                if (time in start until end)""", """            if (!inputDone) {
+                trace?.packet(time)
+                if (time in start until end)""")
+    replace("""        fun drainOutput(waitUs: Long): Boolean {
+            analysisContext.ensureActive()
+            val index = decoder.dequeueOutputBuffer(info, waitUs)
+            if (index < 0) return index != MediaCodec.INFO_TRY_AGAIN_LATER
+""", """        fun drainOutput(index: Int, info: MediaCodec.BufferInfo): Boolean {
+            analysisContext.ensureActive()
+""")
+    replace("""                val time = info.presentationTimeUs
+""", """                val time = info.presentationTimeUs
+                if (trace != null) {
+                    if (outputDone) trace.eos++
+                    if (info.size > 0) trace.decoded++
+                }
+""")
+    replace("""                    sampler.offer(time - clipStartUs, luma)""",
+            """                    trace?.picture(time - clipStartUs, luma)
+                    sampler.offer(time - clipStartUs, luma)""")
+    replace("""        while (!outputDone) {
+            if (batchBuffers) {
+                var progressed = false
+                while (!outputDone && drainOutput(0L)) progressed = true
+                while (!outputDone && !inputDone && feedInput(0L)) progressed = true
+                if (!progressed && !outputDone) drainOutput(1_000L)
+            } else {
+                if (!inputDone) feedInput(10_000L)
+                drainOutput(10_000L)
+            }
+        }
+        sampler.finish()""", """        fun pollInput(waitUs: Long): Boolean {
+            analysisContext.ensureActive()
+            val index = decoder.dequeueInputBuffer(waitUs)
+            if (trace != null && index < 0) trace.emptyPolls++
+            return index >= 0 && feedInput(index)
+        }
+        fun pollOutput(waitUs: Long): Boolean {
+            analysisContext.ensureActive()
+            val index = decoder.dequeueOutputBuffer(info, waitUs)
+            if (trace != null && index == MediaCodec.INFO_TRY_AGAIN_LATER) trace.emptyPolls++
+            return if (index < 0) index != MediaCodec.INFO_TRY_AGAIN_LATER else drainOutput(index, info)
+        }
+        while (!outputDone) {
+            if (delivery != null) {
+                when (val event = delivery.receive()) {
+                    is CloudCallbackDelivery.Input -> {
+                        if (inputDone) continue
+                        if (trace != null) trace.inputEvents++
+                        feedInput(event.index)
+                    }
+                    is CloudCallbackDelivery.Output -> {
+                        if (trace != null) trace.outputEvents++
+                        drainOutput(event.index, event.info)
+                    }
+                }
+            } else if (batchBuffers) {
+                var progressed = false
+                while (!outputDone && pollOutput(0L)) progressed = true
+                while (!outputDone && !inputDone && pollInput(0L)) progressed = true
+                if (!progressed && !outputDone) pollOutput(1_000L)
+            } else {
+                if (!inputDone) pollInput(10_000L)
+                pollOutput(10_000L)
+            }
+        }
+        sampler.finish()""")
+    return source + "\n\n" + types
+
+
+def prepare_complete_quick(decoder, image_reader=False, platform_workers=False, stage_profile=False, callbacks=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("Complete Quick tests run only in the disposable GitHub runner")
     project = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
@@ -1007,7 +1125,9 @@ def prepare_complete_quick(decoder, image_reader=False, platform_workers=False, 
             raise ValueError(f"Missing or duplicate {label}")
         return kit.split(start, 1)[1].split(end, 1)[0]
 
-    if stage_profile:
+    if callbacks:
+        label = "QUICK_CALLBACK_TEST"
+    elif stage_profile:
         label = "QUICK_STAGE_TEST"
     elif image_reader:
         label = "IMAGE_SURFACE_TEST"
@@ -1019,11 +1139,14 @@ def prepare_complete_quick(decoder, image_reader=False, platform_workers=False, 
     tests = test.read_text(encoding="utf-8")
     anchor = "    @Test fun quickWorkerProbe"
     if tests.count(anchor) != 1 or any(name in tests for name in (
-        "fun completeQuickRouteProbe", "fun imageSurfaceProbe", "fun platformQuickWorkersProbe", "fun stagesOfUnchangedQuick",
+        "fun completeQuickRouteProbe", "fun imageSurfaceProbe", "fun platformQuickWorkersProbe",
+        "fun stagesOfUnchangedQuick", "fun callbackDecoderProbe",
     )):
         raise ValueError("Unexpected staged test source")
     source = decoder.read_text(encoding="utf-8")
-    if stage_profile:
+    if callbacks:
+        overlaid = quick_callback_source(source, payload("QUICK_CALLBACK_TYPES"))
+    elif stage_profile:
         overlaid = quick_stage_source(source, payload("QUICK_STAGE_TYPES"))
     else:
         overlaid = {
@@ -1258,6 +1381,65 @@ def compare_image_surface(log, case, pairs):
               f"readerMs={pair_rows['reader']['analysisMs']} steadyPlayback={playback}")
 
 
+def compare_quick_callbacks(log, pairs):
+    lines = log.read_text(encoding="utf-8").splitlines()
+    rows = [dict(item.split("=", 1) for item in line.split()[1:])
+            for line in lines if line.startswith("CALLBACK_TRIAL ")]
+    expected_order = [("1", "poll"), ("1", "callback"), ("2", "callback"), ("2", "poll")][:pairs * 2]
+    if ([(row["pair"], row["arm"]) for row in rows] != expected_order or
+            len({row["pid"] for row in rows}) != len(rows)):
+        if any(line.startswith("CALLBACK_PRECHECK_BLOCKED ") for line in lines):
+            raise ValueError("Native playback did not reach the fixed pre-scan load; no timing comparison")
+        raise ValueError("Missing callback observations in separate, counterbalanced processes")
+
+    for row in rows:
+        print(f"QUICK_CALLBACK_OBSERVED pair={row['pair']} arm={row['arm']} status={row['status']} "
+              f"elapsedNs={row['elapsedNs']} packets={row['packets']} decoded={row['decoded']} "
+              f"inWindow={row['inWindow']} eos={row['eos']} emptyPolls={row['emptyPolls']} "
+              f"inputEvents={row['inputEvents']} outputEvents={row['outputEvents']}")
+        validate_playback(row)
+        print_playback([row], f"callback-{row['pair']}-{row['arm']}")
+        elapsed = int(row["elapsedNs"])
+        if (row["status"] != "ready" or not 0 < elapsed <= 45_000_000_000 or
+                row["source"] != "1920x1080" or row["codec"] != "c2.android.avc.decoder" or
+                row["windows"] != "8000000:16000000,32000000:40000000,56000000:64000000" or
+                row["fallbacks"] != "0" or row["eos"] != "3" or row["windowAttempts"] != "3" or
+                row["packets"] != "594" or row["decoded"] != "594" or
+                row["inWindow"] != "576" or row["retained"] != "576" or int(row["anchors"]) < 12 or
+                not 1_900 <= int(row["idleMs"]) <= 2_800 or not steady_surface_playback(row, "idle") or
+                not all(re.fullmatch(r"[a-f0-9]{64}", row[k]) for k in ("packetHash", "rawHash", "evidence"))):
+            raise ValueError("Probe did not complete all three reference windows with the same decoder and active load")
+        if row["arm"] == "callback":
+            if row["emptyPolls"] != "0" or int(row["inputEvents"]) != 597 or not 594 <= int(row["outputEvents"]) <= 597:
+                raise ValueError("Callback arm did not receive all buffer events without polling")
+        elif int(row["emptyPolls"]) <= 0 or row["inputEvents"] != "0" or row["outputEvents"] != "0":
+            raise ValueError("Polling arm did not use the original synchronous delivery")
+    if any(any(row[k] != rows[0][k] for k in ("packetHash", "rawHash", "evidence", "anchors")) for row in rows[1:]):
+        raise ValueError("Callback decoder changed the packet sequence, raw pictures or matcher inputs")
+
+    advance = True
+    for pair in range(1, pairs + 1):
+        arms = {row["arm"]: row for row in rows if row["pair"] == str(pair)}
+        baseline, candidate = arms["poll"], arms["callback"]
+        poll_ns, callback_ns = int(baseline["elapsedNs"]), int(candidate["elapsedNs"])
+        # This is a screening model for the same 5,004-packet synthetic workload,
+        # not a conclusion about its full six-clip speed or real phone performance.
+        projected = callback_ns * 5_004 / 594
+        playing = all(steady_surface_playback(row, "scan") for row in arms.values())
+        stable = all(
+            int(candidate["scan" + missed]) * int(baseline["scan" + count])
+            <= int(baseline["scan" + missed]) * int(candidate["scan" + count])
+            for missed, count in (("Dropped", "Rendered"), ("Missed", "Ui"))
+        )
+        qualifies = projected <= 45_000_000_000 and callback_ns * 5 <= poll_ns * 4 and playing and stable
+        advance = advance and qualifies
+        print(f"QUICK_CALLBACK_PARITY pair={pair} pollNs={poll_ns} callbackNs={callback_ns} "
+              f"referenceChangePct={100 * (poll_ns - callback_ns) / poll_ns:.3f} "
+              f"linearFullProjectionNs={int(projected)} playing={str(playing).lower()} "
+              f"counterNonRegressed={str(stable).lower()}")
+    print(f"QUICK_CALLBACK_SCREEN pairs={pairs} advance={str(advance).lower()}")
+
+
 def verify_review_receipt(path, phase):
     suite = ET.parse(path).getroot()
     if any(suite.attrib.get(key) != value for key, value in
@@ -1308,6 +1490,8 @@ def main():
     parser.add_argument("--compare-complete-quick", type=int, choices=[1, 5], help="Qualify whole-scan evidence")
     parser.add_argument("--prepare-quick-profile", action="store_true", help="Observe unchanged Quick on the hosted emulator")
     parser.add_argument("--verify-quick-profile", action="store_true", help="Validate stage and partial-window receipts")
+    parser.add_argument("--prepare-quick-callbacks", action="store_true", help="Stage exact-reference buffer delivery test")
+    parser.add_argument("--compare-quick-callbacks", type=int, choices=[1, 2], help="Compare same-frame callback delivery")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
     parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
@@ -1328,6 +1512,12 @@ def main():
         return
     if args.verify_quick_profile:
         verify_quick_stage_profile(args.directory)
+        return
+    if args.prepare_quick_callbacks:
+        prepare_complete_quick(args.directory, callbacks=True)
+        return
+    if args.compare_quick_callbacks:
+        compare_quick_callbacks(args.directory, args.compare_quick_callbacks)
         return
     if args.prepare_platform_workers:
         prepare_complete_quick(args.directory, platform_workers=True)

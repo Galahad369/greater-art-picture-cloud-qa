@@ -1950,3 +1950,162 @@ private inline fun CloudQuickTake?.dequeue(status: CloudQuickStage, empty: Cloud
     }
 }
 GA_QUICK_STAGE_TYPES_END */
+
+/* GA_QUICK_CALLBACK_TEST_BEGIN
+    @Test fun callbackDecoderProbe(): Unit = runBlocking {
+        val arguments = InstrumentationRegistry.getArguments()
+        val arm = requireNotNull(arguments.getString("gaCallbackArm"))
+        val pair = requireNotNull(arguments.getString("gaCallbackPair")).toInt()
+        require(arm in listOf("poll", "callback") && pair in 1..2)
+        val reference = fixture("hd/reference.mp4", 72_000)
+        val trace = CloudCallbackTrace()
+        val engine = StackPictureAlign(instrumentation.targetContext).apply {
+            cloudUseCallbacks = arm == "callback"
+            cloudCallbackTrace = trace
+        }
+        val playback = PlaybackProbe(fixture("hd/playback.mp4", 72_000))
+        try {
+            playback.start()
+            delay(500)
+            var idleStart = playback.snapshot()
+            var scanStart = idleStart
+            var steady = false
+            val pid = Process.myPid()
+            for (attempt in 1..3) {
+                delay(2_000)
+                scanStart = playback.snapshot()
+                val ms = scanStart.ms - idleStart.ms
+                val position = scanStart.position - idleStart.position
+                val rendered = scanStart.rendered - idleStart.rendered
+                val dropped = scanStart.dropped - idleStart.dropped
+                steady = ms in 1_900L..2_800L && position * 10 in (ms * 9)..(ms * 11) &&
+                    rendered * 1_000L >= ms * 22 && dropped >= 0 && dropped * 20 <= rendered + dropped &&
+                    scanStart.gaps == idleStart.gaps && scanStart.bufs == idleStart.bufs &&
+                    scanStart.missing == idleStart.missing
+                Log.i("GA-QuickCallback", "CALLBACK_IDLE pair=$pair arm=$arm pid=$pid attempt=$attempt ready=$steady " +
+                    scanStart.reportSince(idleStart, "idle"))
+                if (steady) break
+                idleStart = scanStart
+            }
+            if (!steady) {
+                Log.i("GA-QuickCallback", "CALLBACK_PRECHECK_BLOCKED pair=$pair arm=$arm pid=$pid")
+                return@runBlocking
+            }
+            val start = SystemClock.elapsedRealtimeNanos()
+            val read = withTimeoutOrNull(45_000L) { engine.readSamples(reference, StackPictureSearch.QUICK) }
+            val elapsed = SystemClock.elapsedRealtimeNanos() - start
+            val scanEnd = playback.snapshot()
+            val samples = (read as? StackPictureReadResult.Ready)?.samples
+            val status = when (read) {
+                is StackPictureReadResult.Ready -> "ready"
+                is StackPictureReadResult.Failed -> read.reason.name
+                null -> "deadline"
+            }
+            val windowBounds = samples?.windows?.joinToString(",") { "${it.startUs}:${it.endUs}" } ?: "-"
+            val evidence = samples?.let { fingerprint(it, includeCodecs = false) } ?: "-"
+            val anchors = samples?.let { prepareStackPictureReference(it.frames)?.anchors?.size } ?: 0
+            Log.i("GA-QuickCallback", "CALLBACK_TRIAL pair=$pair arm=$arm pid=$pid status=$status " +
+                "elapsedNs=$elapsed source=1920x1080 windows=$windowBounds " +
+                "codec=${samples?.decoderNames?.joinToString(",") ?: "-"} fallbacks=${samples?.fallbackWindows?.size ?: -1} " +
+                "retained=${samples?.frames?.size ?: 0} anchors=$anchors evidence=$evidence ${trace.receipt()} " +
+                scanStart.reportSince(idleStart, "idle") + " " + scanEnd.reportSince(scanStart, "scan"))
+        } finally {
+            playback.close()
+        }
+    }
+GA_QUICK_CALLBACK_TEST_END */
+
+/* GA_QUICK_CALLBACK_TYPES_BEGIN
+/** Read-only counters; both arms use the same hash work on the same pictures. */
+internal class CloudCallbackTrace {
+    private val packetTimes = MessageDigest.getInstance("SHA-256")
+    private val pictures = MessageDigest.getInstance("SHA-256")
+    private val timeBytes = ByteBuffer.allocate(Long.SIZE_BYTES)
+    private val pictureBytes = ByteBuffer.allocate(Long.SIZE_BYTES + STACK_PICTURE_GRID * STACK_PICTURE_GRID)
+    private var packets = 0
+    private var inWindow = 0
+    var decoded = 0
+    var eos = 0
+    var windows = 0
+    var emptyPolls = 0
+    var inputEvents = 0
+    var outputEvents = 0
+
+    fun packet(timeUs: Long) {
+        timeBytes.putLong(0, timeUs)
+        packetTimes.update(timeBytes.array())
+        packets++
+    }
+
+    fun picture(timeUs: Long, luma: FloatArray) {
+        pictureBytes.clear()
+        pictureBytes.putLong(timeUs)
+        for (value in luma) pictureBytes.put(value.toInt().toByte())
+        pictures.update(pictureBytes.array())
+        inWindow++
+    }
+
+    fun receipt(): String {
+        val inputHash = packetTimes.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+        val rawHash = pictures.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+        return "packets=$packets decoded=$decoded inWindow=$inWindow eos=$eos windowAttempts=$windows " +
+            "emptyPolls=$emptyPolls inputEvents=$inputEvents outputEvents=$outputEvents " +
+            "packetHash=$inputHash rawHash=$rawHash"
+    }
+}
+
+/** The callback thread hands out indices only. The decode coroutine owns all buffer and extractor calls. */
+private class CloudCallbackDelivery : MediaCodec.Callback() {
+    sealed interface Event
+    data class Input(val index: Int) : Event
+    data class Output(val index: Int, val info: MediaCodec.BufferInfo) : Event
+
+    private val thread = HandlerThread("ga-picture-callbacks").apply { start() }
+    val handler = Handler(thread.looper)
+    private val dispatcher = handler.asCoroutineDispatcher()
+    private val events = Channel<Event>(64)
+
+    private fun send(event: Event) {
+        val offered = events.trySend(event)
+        if (offered.isFailure && !offered.isClosed) {
+            events.close(IllegalStateException("Codec callback queue exceeded the probe limit"))
+        }
+    }
+
+    override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = send(Input(index))
+
+    override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+        val copy = MediaCodec.BufferInfo()
+        copy.set(info.offset, info.size, info.presentationTimeUs, info.flags)
+        send(Output(index, copy))
+    }
+
+    override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
+        events.close(error)
+    }
+
+    override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) = Unit
+
+    suspend fun receive(): Event = events.receive()
+
+    suspend fun restart(codec: MediaCodec) {
+        codec.flush()
+        withContext(dispatcher) {
+            // Run after callback messages posted before flush. Their indices
+            // are invalid and must not cross the new start boundary.
+            while (true) {
+                val old = events.tryReceive()
+                if (old.isSuccess) continue
+                old.exceptionOrNull()?.let { throw it }
+                break
+            }
+            codec.start()
+        }
+    }
+
+    fun close() {
+        events.cancel()
+        thread.quitSafely()
+    }
+}
+GA_QUICK_CALLBACK_TYPES_END */
