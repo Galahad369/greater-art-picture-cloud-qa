@@ -403,6 +403,41 @@ internal data class CloudRawPicture(val timeUs: Long, val luma: ByteArray)
     return source
 
 
+def wider_user_source(source):
+    """Instrument the exact estimator call, not the controller's timeout or the matcher."""
+    source = wider_observation_source(source)
+
+    def replace(before, after):
+        nonlocal source
+        if source.count(before) != 1:
+            raise ValueError("User Wider fixture does not match the pinned decoder")
+        source = source.replace(before, after, 1)
+
+    replace("val referenceRead = readSamples(primary, search)",
+            "val referenceRead = cloudUserRead(primary, search, null)")
+    replace("when (val read = readSamples(file, search, reference.windows))",
+            "when (val read = cloudUserRead(file, search, reference.windows))")
+    replace("    internal suspend fun readSamples(",
+            """    private suspend fun cloudUserRead(file: MediaFile, search: StackPictureSearch,
+        reference: List<StackPictureWindow>?): StackPictureReadResult {
+        val read = CloudUserWiderRead.action ?: return readSamples(file, search, reference)
+        return read(this, file, search, reference)
+    }
+
+    internal suspend fun readSamples(""")
+    replace("        fun drainOutput(waitUs: Long): Boolean", "        suspend fun drainOutput(waitUs: Long): Boolean")
+    replace("    fun retain(timeUs: Long, luma: FloatArray)", "    suspend fun retain(timeUs: Long, luma: FloatArray)")
+    replace("    val onFrame: ((CloudRawPictureAttempt) -> Unit)?", "    val onFrame: (suspend (CloudRawPictureAttempt) -> Unit)?")
+    replace("    private val onFrame: ((CloudRawPictureAttempt) -> Unit)?",
+            "    private val onFrame: (suspend (CloudRawPictureAttempt) -> Unit)?")
+    return source + """
+internal object CloudUserWiderRead {
+    @Volatile var action: (suspend (StackPictureAlign, MediaFile, StackPictureSearch,
+        List<StackPictureWindow>?) -> StackPictureReadResult)? = null
+}
+"""
+
+
 def prepare_review(directory):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("Review fixtures are restricted to the disposable GitHub runner")
@@ -431,7 +466,7 @@ public final class CloudPictureReviewFreshnessTest {
         out.write(section("PATCH"))
 
 
-def prepare_stack_flow(directory):
+def prepare_stack_flow(directory, user_wider=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("Stack fixtures are restricted to the disposable GitHub runner")
     source = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
@@ -443,8 +478,27 @@ def prepare_stack_flow(directory):
         if kit.count(start) != 1 or kit.count(stop) != 1:
             raise ValueError(f"Missing or duplicate fixture: {label}")
         return kit.split(start, 1)[1].split(stop, 1)[0] + "\n"
+    test = payload("STACK_FLOW_TEST")
+    if user_wider:
+        method_anchor = "    private fun mountStack("
+        import_anchor = "import android.content.ComponentName\n"
+        if test.count(method_anchor) != 1 or test.count(import_anchor) != 1:
+            raise ValueError("User Wider fixture expects the pinned Stack UI test template")
+        test = test.replace(method_anchor, payload("WIDER_USER_METHOD") + "\n" + method_anchor, 1)
+        test = test.replace(import_anchor, import_anchor + """import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.withContext
+""", 1)
+        test += "\n" + payload("WIDER_USER_PROBE")
+        decoder = source / "app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt"
+        decoder.write_text(wider_user_source(decoder.read_text(encoding="utf-8")), encoding="utf-8")
     with (tests / "CloudStackPictureFlowTest.kt").open("x", encoding="utf-8") as out:
-        out.write(payload("STACK_FLOW_TEST"))
+        out.write(test)
     for name, label in (("picture-review-guard.patch", "REVIEW_PATCH"), ("picture-live-transport.patch", "STACK_FLOW_PATCH")):
         with (directory / name).open("x", encoding="utf-8") as out:
             out.write(payload(label))
@@ -488,6 +542,45 @@ def verify_stack_flow_receipt(path, phase):
     if (wants_video and int(row["pauseEvents"]) != 0) or (not wants_video and int(row["pauseEvents"]) < 1):
         raise ValueError("Unexpected transport state during picture analysis")
     print(f"STACK_FLOW_{phase.upper()}=QUALIFIED " + records[-1])
+
+
+def verify_user_wider(path):
+    prefix = "WIDER_FLOW_RECEIPT "
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith(prefix):
+            continue
+        fields = [part.split("=", 1) for part in line[len(prefix):].split()]
+        row = dict(fields)
+        if len(row) != len(fields):
+            raise ValueError("Duplicate Wider receipt field")
+        rows.append(row)
+    if [row["phase"] for row in rows] != ["full", "reuse", "changed"] or len({row["pid"] for row in rows}) != 3:
+        raise ValueError("Expected separate full, reuse, and changed-source Stack processes")
+    expected = {"full": ("0,0", "false,false"), "reuse": ("3,1", "false,false"), "changed": ("3,0", "false,true")}
+    full, reuse, changed = rows
+    for row in rows:
+        if (not 44_500 <= int(row["quickMs"]) <= 55_000 or not 0 < int(row["widerMs"]) <= 110_000
+                or row["cut"] != "8" or row["completed"] != "3,1"
+                or any(row[k] != "true" for k in ("timeout", "manualWider", "interruptedReread", "beforeApplyUnset"))
+                or row["video"] != "true,true" or row["paused"] != "0"
+                or not abs(float(row["proposedUs"]) - 500_000) <= 2_000
+                or row["proposedUs"] != row["appliedUs"]
+                or row["rawCount"] != "1728,1740"
+                or (row["reused"], row["stale"]) != expected[row["phase"]]):
+            raise ValueError(f"Missing or incorrect Stack Wider behavior: {row['phase']}")
+        for field in ("raw", "scored"):
+            hashes = row[field].split(",")
+            if row[field] != full[field] or len(hashes) != 2 or not all(re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes):
+                raise ValueError(f"Native pictures changed after Wider retry: {field} {row['phase']}")
+        if row["proposedUs"] != full["proposedUs"]:
+            raise ValueError("Wider retry changed the known reviewed offset")
+    full_counts, reuse_counts, changed_counts = [tuple(map(int, row["packets"].split(","))) for row in rows]
+    if (full_counts != (1728, 1740) or len(reuse_counts) != 2
+            or not all(0 < gap < original for gap, original in zip(reuse_counts, full_counts, strict=True))
+            or changed_counts != (reuse_counts[0], full_counts[1])):
+        raise ValueError("Retry did not reduce real packet reads, or it reused changed companion frames")
+    print("WIDER_USER_FLOW=PASS (synthetic Stack UI with real deadline, exact frames and changed-source control)")
 
 
 def verify_wider_partial(path):
@@ -933,6 +1026,8 @@ def main():
     parser.add_argument("--verify-review-receipt", choices=["baseline", "candidate"], help="Require the intended red or green Apply test")
     parser.add_argument("--prepare-stack-flow", action="store_true", help="Stage the real Stack flow and generated fixtures")
     parser.add_argument("--verify-stack-flow", choices=["baseline", "candidate"], help="Require actual native Stack receipt")
+    parser.add_argument("--prepare-wider-flow", action="store_true", help="Stage a real Quick deadline and user Wider retry")
+    parser.add_argument("--verify-wider-flow", action="store_true", help="Compare real Stack UI receipts with and without reuse")
     parser.add_argument("--verify-wider-partial", action="store_true", help="Check native receipts after an interrupted Quick window")
     parser.add_argument("--prepare-complete-quick", action="store_true", help="Add observation hooks in disposable Quick decoder")
     parser.add_argument("--compare-complete-quick", type=int, choices=[1, 5], help="Qualify whole-scan evidence")
@@ -968,6 +1063,12 @@ def main():
         return
     if args.verify_stack_flow:
         verify_stack_flow_receipt(args.directory, args.verify_stack_flow)
+        return
+    if args.prepare_wider_flow:
+        prepare_stack_flow(args.directory, user_wider=True)
+        return
+    if args.verify_wider_flow:
+        verify_user_wider(args.directory)
         return
     if args.prepare_review:
         prepare_review(args.directory)

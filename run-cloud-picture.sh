@@ -32,6 +32,7 @@ case "$mode" in
   decoder-image-surface) fixture_options=(); worker_load=off ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
+  wider-user-flow) fixture_options=(); worker_load=off ;;
   wider-playback) fixture_options=(); worker_load=off ;;
   review-freshness) fixture_options=(); worker_load=off ;;
   stack-flow) fixture_options=(); worker_load=off ;;
@@ -131,10 +132,10 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == wider-reuse || $mode == wider-partial || $mode == wider-playback || $mode == stack-flow ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == wider-reuse || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then
   hd_options=(--hd)
   if [[ $mode == decoder-reference || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
-  if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-partial || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
+  if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
   if [[ $mode == wider-partial ]]; then hd_options+=(--extend-wider-playback); fi
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
   sha256sum "$test_assets/hd/"*.mp4
@@ -150,6 +151,8 @@ if [[ $mode == wider-reuse || $mode == wider-partial || $mode == wider-playback 
     sha256sum "$kit/CloudPictureProbeTest.kt" "$android_project/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt"
   fi
   install -m 0644 "$kit/CloudPictureProbeTest.kt" "$test_source"
+elif [[ $mode == wider-user-flow ]]; then
+  install -m 0644 "$kit/CloudPictureProbeTest.kt" "$test_source"
 else
   # The extra tests depend on observation hooks installed only in Wider mode.
   sed '/^\/\/ GA_CLOUD_WIDER_ONLY/,$d' "$kit/CloudPictureProbeTest.kt" >"$test_source"
@@ -163,11 +166,23 @@ if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $m
   [[ $(git -C "$source_root" diff --name-only) == "$decoder_source" ]]
   sha256sum "$test_source" "$source_root/$decoder_source"
 fi
-if [[ $mode == stack-flow ]]; then
-  python3 -B "$kit/make_fixtures.py" --prepare-stack-flow "$scratch"
+if [[ $mode == stack-flow || $mode == wider-user-flow ]]; then
+  stage=--prepare-stack-flow
+  if [[ $mode == wider-user-flow ]]; then stage=--prepare-wider-flow; fi
+  python3 -B "$kit/make_fixtures.py" "$stage" "$scratch"
   sha256sum "$(dirname -- "$test_source")/CloudStackPictureFlowTest.kt" \
     "$test_assets/stack-flow/"*.mp4 >"$scratch/stack-inputs.sha256"
   sha256sum "$scratch/picture-review-guard.patch" "$scratch/picture-live-transport.patch"
+  if [[ $mode == wider-user-flow ]]; then
+    controller='greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt'
+    decoder='greater-art/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt'
+    screen='greater-art/app/src/main/java/com/local/listentomusic/ui/StackScreen.kt'
+    git -C "$source_root" apply --recount --directory="$(dirname -- "$controller")" "$scratch/picture-review-guard.patch"
+    git -C "$source_root" apply --recount "$scratch/picture-live-transport.patch"
+    [[ $(git -C "$source_root" diff --name-only) == "$controller"$'\n'"$decoder"$'\n'"$screen" ]]
+    sha256sum --check "$scratch/stack-inputs.sha256"
+    sha256sum "$source_root/$controller" "$source_root/$decoder" "$source_root/$screen"
+  fi
 fi
 sha256sum "$test_assets/"*.mp4
 
@@ -286,6 +301,20 @@ if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers ]]; t
       python3 -B "$kit/make_fixtures.py" "$comparison" "$pair" "$scratch/quick-full.log"
     fi
   done
+  exit 0
+fi
+
+if [[ $mode == wider-user-flow ]]; then
+  wider_flow='com.local.listentomusic.playback.CloudStackPictureFlowTest#widerAfterTheRealQuickDeadline'
+  for phase in full reuse changed; do
+    "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+    if ! run_test "wider-user-$phase" 'OK (1 test)' -e class "$wider_flow" -e gaWiderFlow "$phase"; then
+      "$adb" -s "$serial" logcat -d -s 'GA-CloudWiderFlow:I' 'GA-StackPictureDecode:I' 'ExoPlayerImplInternal:E'
+      exit 6
+    fi
+  done
+  "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudWiderFlow:I' | tr -d '\r' | tee "$scratch/wider-flow.log"
+  python3 -B "$kit/make_fixtures.py" --verify-wider-flow "$scratch/wider-flow.log"
   exit 0
 fi
 

@@ -748,42 +748,12 @@ class CloudWiderReuseProbeTest {
 
     private suspend fun fillGaps(file: MediaFile, saved: List<CloudRawPictureAttempt>): Retry {
         val started = SystemClock.elapsedRealtime()
-        require(saved.isNotEmpty() && saved.all { it.complete }) { "Only completed windows can be reused" }
         val end = file.durationMs * 1000L
-        var start = 0L
-        val windows = buildList {
-            for (block in saved) {
-                val window = block.window
-                check(start < window.startUs && window.startUs < window.endUs && window.endUs < end)
-                add(StackPictureWindow(start, window.startUs))
-                start = window.endUs
-            }
-            add(StackPictureWindow(start, end))
-        }
+        val windows = CloudNativeWider.gaps(saved, end)
         val gaps = read(file, StackPictureSearch.WIDE, trace = CloudRawPictureRead(windows, rawOnly = true))
         check(gaps.samples.frames.isEmpty()) { "The retry must not sample each gap separately" }
         val blocks = (saved + gaps.trace.blocks).sortedBy { it.window.startUs }
-        val frames = ArrayList<StackPictureFrame>()
-        val context = currentCoroutineContext()
-        val sampler = StackPictureNearestSampler(30, end) { timeUs, pixels ->
-            stackPictureFrame(timeUs, pixels)?.let(frames::add)
-        }
-        val pixels = FloatArray(STACK_PICTURE_GRID * STACK_PICTURE_GRID)
-        var boundary = 0L
-        var previous = -1L
-        for (block in blocks) {
-            check(block.window.startUs == boundary)
-            boundary = block.window.endUs
-            for (frame in block.frames) {
-                context.ensureActive()
-                check(frame.timeUs in block.window.startUs until boundary && frame.timeUs > previous)
-                previous = frame.timeUs
-                for (index in pixels.indices) pixels[index] = (frame.luma[index].toInt() and 255).toFloat()
-                sampler.offer(frame.timeUs, pixels)
-            }
-        }
-        check(boundary == end)
-        sampler.finish()
+        val frames = CloudNativeWider.stitch(blocks, end)
         return Retry(gaps, blocks, frames, SystemClock.elapsedRealtime() - started)
     }
 
@@ -804,30 +774,8 @@ class CloudWiderReuseProbeTest {
         assertTrue("Wider retry must actually feed fewer packets", reused.gaps.packets < full.packets)
     }
 
-    private fun rawFingerprint(blocks: List<CloudRawPictureAttempt>): Pair<Int, String> {
-        val hash = MessageDigest.getInstance("SHA-256")
-        val stamp = ByteBuffer.allocate(8)
-        var count = 0
-        for (block in blocks) for (frame in block.frames) {
-            count++
-            stamp.putLong(0, frame.timeUs)
-            hash.update(stamp.array())
-            hash.update(frame.luma)
-        }
-        return count to hash.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-    }
-
-    private fun selectedFingerprint(frames: List<StackPictureFrame>): String {
-        val bytes = ByteBuffer.allocate(16 + STACK_PICTURE_GRID * STACK_PICTURE_GRID * 4)
-        val hash = MessageDigest.getInstance("SHA-256")
-        for (frame in frames) {
-            bytes.clear()
-            bytes.putLong(frame.timeUs).putLong(frame.edges)
-            for (pixel in frame.pixels) bytes.putFloat(pixel)
-            hash.update(bytes.array())
-        }
-        return hash.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-    }
+    private fun rawFingerprint(blocks: List<CloudRawPictureAttempt>) = CloudNativeWider.rawFingerprint(blocks)
+    private fun selectedFingerprint(frames: List<StackPictureFrame>) = CloudNativeWider.selectedFingerprint(frames)
 
     private suspend fun offset(primary: List<StackPictureFrame>, companion: List<StackPictureFrame>): Double {
         val context = currentCoroutineContext()
@@ -844,6 +792,73 @@ class CloudWiderReuseProbeTest {
         }
         return MediaFile(file.path, name, durationMs, file.length(), file.lastModified(), MediaKind.VIDEO)
     }
+}
+
+internal object CloudNativeWider {
+    fun gaps(saved: List<CloudRawPictureAttempt>, end: Long): List<StackPictureWindow> {
+        require(saved.isNotEmpty() && saved.all { it.complete }) { "Only completed windows can be reused" }
+        var start = 0L
+        return buildList {
+            for (block in saved) {
+                val window = block.window
+                check(start < window.startUs && window.startUs < window.endUs && window.endUs < end)
+                add(StackPictureWindow(start, window.startUs))
+                start = window.endUs
+            }
+            add(StackPictureWindow(start, end))
+        }
+    }
+
+    suspend fun stitch(blocks: List<CloudRawPictureAttempt>, end: Long): List<StackPictureFrame> {
+        val frames = ArrayList<StackPictureFrame>()
+        val context = currentCoroutineContext()
+        val sampler = StackPictureNearestSampler(30, end) { timeUs, pixels ->
+            stackPictureFrame(timeUs, pixels)?.let(frames::add)
+        }
+        val pixels = FloatArray(STACK_PICTURE_GRID * STACK_PICTURE_GRID)
+        var boundary = 0L
+        var previous = -1L
+        for (block in blocks) {
+            check(block.complete && block.window.startUs == boundary)
+            boundary = block.window.endUs
+            for (frame in block.frames) {
+                context.ensureActive()
+                check(frame.timeUs in block.window.startUs until boundary && frame.timeUs > previous)
+                previous = frame.timeUs
+                for (index in pixels.indices) pixels[index] = (frame.luma[index].toInt() and 255).toFloat()
+                sampler.offer(frame.timeUs, pixels)
+            }
+        }
+        check(boundary == end)
+        sampler.finish()
+        return frames
+    }
+
+    fun rawFingerprint(blocks: List<CloudRawPictureAttempt>): Pair<Int, String> {
+        val hash = MessageDigest.getInstance("SHA-256")
+        val stamp = ByteBuffer.allocate(8)
+        var count = 0
+        for (block in blocks) for (frame in block.frames) {
+            count++
+            stamp.putLong(0, frame.timeUs)
+            hash.update(stamp.array())
+            hash.update(frame.luma)
+        }
+        return count to hash.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+
+    fun selectedFingerprint(frames: List<StackPictureFrame>): String {
+        val bytes = ByteBuffer.allocate(16 + STACK_PICTURE_GRID * STACK_PICTURE_GRID * 4)
+        val hash = MessageDigest.getInstance("SHA-256")
+        for (frame in frames) {
+            bytes.clear()
+            bytes.putLong(frame.timeUs).putLong(frame.edges)
+            for (pixel in frame.pixels) bytes.putFloat(pixel)
+            hash.update(bytes.array())
+        }
+        return hash.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+
 }
 
 /* GA_REVIEW_ORACLE_BEGIN
@@ -1138,28 +1153,7 @@ class CloudStackPictureFlowTest {
             val primary = fixture("reference.mp4", 72_000)
             val copy = fixture("shift-500ms.mp4", 72_500)
             val files = listOf(primary, copy)
-            check(files.all { mediaReadable(context, it) }) { "Stack test clips are not readable" }
-            compose.setContent {
-                MaterialTheme {
-                    Column(Modifier.fillMaxSize()) {
-                        AndroidView(
-                            modifier = Modifier.fillMaxWidth().height(132.dp),
-                            factory = {
-                                PlayerView(it).apply {
-                                    useController = false
-                                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                    player = controller
-                                    surface = requireNotNull(videoSurfaceView as? SurfaceView)
-                                }
-                            },
-                        )
-                        StackScreen(files, AppLanguage.ENGLISH, PaddingValues(), primary.path, emptyList(),
-                            onLoadThumbnail = { null }, savedStacks = emptyList(),
-                            onSaveStack = { _, _, _, _, _ -> }, onDeleteStack = {},
-                            onLocateStackFile = { _, _, _ -> false }, onOpenPlayer = {})
-                    }
-                }
-            }
+            mountStack(files, controller)
             onMain {
                 controller.addListener(listener)
                 check(StackPlayback.startCommand != null) { "Playback service has no Stack command" }
@@ -1225,6 +1219,31 @@ class CloudStackPictureFlowTest {
             }
             context.stopService(Intent(context, PlaybackService::class.java))
             for (uri in owned) check(context.contentResolver.delete(uri, null, null) == 1)
+        }
+    }
+
+    private fun mountStack(files: List<MediaFile>, controller: MediaController) {
+        check(files.all { mediaReadable(context, it) }) { "Stack test clips are not readable" }
+        compose.setContent {
+            MaterialTheme {
+                Column(Modifier.fillMaxSize()) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth().height(132.dp),
+                        factory = {
+                            PlayerView(it).apply {
+                                useController = false
+                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                player = controller
+                                surface = requireNotNull(videoSurfaceView as? SurfaceView)
+                            }
+                        },
+                    )
+                    StackScreen(files, AppLanguage.ENGLISH, PaddingValues(), files.first().path, emptyList(),
+                        onLoadThumbnail = { null }, savedStacks = emptyList(),
+                        onSaveStack = { _, _, _, _, _ -> }, onDeleteStack = {},
+                        onLocateStackFile = { _, _, _ -> false }, onOpenPlayer = {})
+                }
+            }
         }
     }
 
@@ -1327,6 +1346,202 @@ class CloudStackPictureFlowTest {
     }
 }
 GA_STACK_FLOW_TEST_END */
+
+/* GA_WIDER_USER_METHOD_BEGIN
+    @Test fun widerAfterTheRealQuickDeadline() {
+        val args = InstrumentationRegistry.getArguments()
+        val phase = requireNotNull(args.getString("gaWiderFlow"))
+        check(phase in setOf("full", "reuse", "changed") && args.getString("gaCloudPicture") == "generated-only")
+        check(Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64" && Build.VERSION.SDK_INT == 36)
+        val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+        val controller = MediaController.Builder(context, token).buildAsync().get(15, TimeUnit.SECONDS)
+        val watch = AtomicBoolean(false)
+        val paused = AtomicInteger()
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (watch.get() && !isPlaying) paused.incrementAndGet()
+            }
+        }
+        try {
+            val primary = fixture("reference.mp4", 72_000)
+            val companion = fixture("shift-500ms.mp4", 72_500)
+            val files = listOf(primary, companion)
+            mountStack(files, controller)
+            onMain {
+                controller.addListener(listener)
+                check(StackPlayback.start(files))
+                StackPlayback.setLoop(true)
+            }
+            awaitPlaying(controller, primary)
+            fun owner() = onMain {
+                val state = StackPlayback.state.value
+                CloudRetryScope(StackPlayback.transportRevision, state.primaryPath, state.slots.map { it.fileForAlignment() })
+            }
+            val initialOwner = owner()
+            val probe = CloudUserWiderProbe(context, phase, companion.path) { owner() == initialOwner }
+            CloudUserWiderRead.action = probe::read
+            watch.set(true)
+            compose.onNodeWithText("Align by picture").performClick()
+            await("Second Quick window held after eight actual decoded frames", 47_000) { probe.interrupted != null }
+            val quickVideo = movingFramePair(controller)
+            await("Actual Quick timeout returned to the Stack screen", 51_000) { !StackAlignmentController.state.value.running }
+            val quickMs = SystemClock.elapsedRealtime() - probe.quickStartedMs
+            val timedOut = StackAlignmentController.state.value
+            check(quickMs in 44_500L..55_000L && timedOut.quickPictureTimedOut && !timedOut.failed &&
+                timedOut.pictureFailures == mapOf(companion.path to StackPictureFailure.QUICK_TIME_LIMIT) &&
+                timedOut.proposal.isEmpty()) { "Did not reach the expected Quick time limit: ${timedOut.pictureFailures.values} ms=$quickMs" }
+            check(probe.completed(primary) == 3 && probe.completed(companion) == 1)
+            compose.onNodeWithText("Quick scan reached its time limit").assertExists()
+            if (phase == "changed") {
+                // Mutate only our generated MediaStore copy. A valid trailing MP4 free box
+                // changes the byte identity without changing the encoded pictures.
+                val uri = Uri.parse(companion.sourcePath)
+                check(uri in owned)
+                requireNotNull(context.contentResolver.openOutputStream(uri, "wa")).use {
+                    it.write(byteArrayOf(0, 0, 0, 8, 102, 114, 101, 101))
+                }
+            }
+            val widerStart = SystemClock.elapsedRealtime()
+            compose.onNodeWithText("Wider search (±30 s)").performClick()
+            await("Wider retry started") { StackAlignmentController.state.value.widePictureSearch }
+            val widerVideo = movingFramePair(controller)
+            await("Wider review ready", 105_000) { !StackAlignmentController.state.value.running }
+            val widerMs = SystemClock.elapsedRealtime() - widerStart
+            watch.set(false)
+            val review = StackAlignmentController.state.value
+            check(!review.failed && !review.quickPictureTimedOut && review.pictureFailures.isEmpty())
+            check(review.proposal.keys == setOf(companion.path))
+            val proposed = requireNotNull(review.proposal[companion.path]).offsetUs
+            check(kotlin.math.abs(proposed - 500_000.0) <= 2_000.0)
+            check(StackPlayback.state.value.slots.single { it.file.path == companion.path }.alignmentOffsetUs == null)
+            compose.onNodeWithText("Review offsets").performClick()
+            compose.onNodeWithTag("STACK_ALIGNMENT_APPLY").performClick()
+            await("Only the reviewed offset applied") { StackAlignmentController.state.value.applied }
+            val applied = requireNotNull(StackPlayback.state.value.slots.single { it.file.path == companion.path }.alignmentOffsetUs)
+            check(applied == proposed && quickVideo && widerVideo && paused.get() == 0)
+            val results = files.map { probe.receipt(it) }
+            check(results[1].rereadInterrupted)
+            Log.i("GA-CloudWiderFlow", "WIDER_FLOW_RECEIPT phase=$phase pid=${android.os.Process.myPid()} " +
+                "quickMs=$quickMs widerMs=$widerMs cut=8 completed=3,1 timeout=true manualWider=true " +
+                "beforeApplyUnset=true proposedUs=$proposed appliedUs=$applied " +
+                "video=$quickVideo,$widerVideo paused=${paused.get()} " +
+                "reused=${results.joinToString(",") { it.reused.toString() }} " +
+                "stale=${results.joinToString(",") { it.stale.toString() }} " +
+                "packets=${results.joinToString(",") { it.packets.toString() }} " +
+                "rawCount=${results.joinToString(",") { it.raw.first.toString() }} " +
+                "raw=${results.joinToString(",") { it.raw.second }} " +
+                "scored=${results.joinToString(",") { it.scored }} interruptedReread=true")
+        } finally {
+            watch.set(false)
+            CloudUserWiderRead.action = null
+            onMain {
+                controller.removeListener(listener)
+                StackAlignmentController.cancel()
+                StackPlayback.stop()
+                controller.release()
+            }
+            context.stopService(Intent(context, PlaybackService::class.java))
+            for (uri in owned) check(context.contentResolver.delete(uri, null, null) == 1)
+        }
+    }
+GA_WIDER_USER_METHOD_END */
+
+/* GA_WIDER_USER_PROBE_BEGIN
+private data class CloudRetryScope(val transport: Long, val primary: String?, val files: List<MediaFile>)
+
+private class CloudUserWiderProbe(
+    private val context: Context,
+    private val phase: String,
+    private val target: String,
+    private val sameSession: () -> Boolean,
+) {
+    data class Receipt(val reused: Int, val stale: Boolean, val packets: Int, val raw: Pair<Int, String>,
+        val scored: String, val rereadInterrupted: Boolean)
+    private data class Entry(val file: MediaFile, val sha: String, val blocks: List<CloudRawPictureAttempt>)
+    private val quick = ConcurrentHashMap<String, Entry>()
+    private val wide = ConcurrentHashMap<String, Receipt>()
+    @Volatile var interrupted: StackPictureWindow? = null
+        private set
+    @Volatile var quickStartedMs = 0L
+        private set
+
+    fun completed(file: MediaFile) = requireNotNull(quick[file.path]).blocks.size
+    fun receipt(file: MediaFile) = requireNotNull(wide[file.path])
+
+    suspend fun read(engine: StackPictureAlign, file: MediaFile, search: StackPictureSearch,
+        reference: List<StackPictureWindow>?): StackPictureReadResult {
+        if (search == StackPictureSearch.QUICK) {
+            if (quickStartedMs == 0L) quickStartedMs = SystemClock.elapsedRealtime()
+            val sha = withContext(Dispatchers.IO) { sourceHash(file) }
+            lateinit var trace: CloudRawPictureRead
+            trace = CloudRawPictureRead(onFrame = { attempt ->
+                if (file.path == target && trace.blocks.size == 1 && attempt.frames.size == 8) {
+                    check(!attempt.complete)
+                    interrupted = attempt.window
+                    // The real outer estimateAll deadline must cancel this read.
+                    awaitCancellation()
+                }
+            })
+            try {
+                return engine.readSamples(file, search, reference, allowLocalAvc = false, cloudRaw = trace)
+            } finally {
+                check(trace.blocks.all { it.complete })
+                quick[file.path] = Entry(file, sha, trace.blocks.toList())
+            }
+        }
+        check(search.maxShiftUs == 30_000_000L)
+        val entry = quick.remove(file.path)
+        val valid = entry != null && entry.file == file && sameSession() &&
+            entry.sha == withContext(Dispatchers.IO) { sourceHash(file) }
+        val saved = if (phase != "full" && valid) requireNotNull(entry).blocks else emptyList()
+        val end = if (saved.isNotEmpty()) withContext(Dispatchers.IO) { videoEndUs(file) } else 0L
+        val trace = if (saved.isEmpty()) CloudRawPictureRead()
+            else CloudRawPictureRead(CloudNativeWider.gaps(saved, end), rawOnly = true)
+        val read = engine.readSamples(file, search, reference, allowLocalAvc = false, cloudRaw = trace)
+        val samples = (read as? StackPictureReadResult.Ready)?.samples ?: return read
+        check(samples.decoderNames == setOf("c2.goldfish.h264.decoder") && samples.fallbackWindows.isEmpty())
+        val blocks = (saved + trace.blocks).sortedBy { it.window.startUs }
+        val result = if (saved.isEmpty()) samples else {
+            check(samples.frames.isEmpty())
+            samples.copy(windows = listOf(StackPictureWindow(0, end)), frames = CloudNativeWider.stitch(blocks, end))
+        }
+        val reread = interrupted?.let { cut ->
+            trace.blocks.any { it.window.startUs <= cut.startUs && it.window.endUs >= cut.endUs }
+        } ?: false
+        wide[file.path] = Receipt(saved.size, phase != "full" && entry != null && !valid,
+            trace.blocks.sumOf { it.packets }, CloudNativeWider.rawFingerprint(blocks),
+            CloudNativeWider.selectedFingerprint(result.frames), reread)
+        return StackPictureReadResult.Ready(result)
+    }
+
+    private fun sourceHash(file: MediaFile): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        requireNotNull(context.contentResolver.openInputStream(Uri.parse(file.sourcePath))).use { input ->
+            val buffer = ByteArray(32 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+
+    private fun videoEndUs(file: MediaFile): Long {
+        check(file.clipStartMs == 0L && file.clipEndMs == null && file.durationMs > 0L)
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(context, Uri.parse(file.sourcePath), null)
+            val format = (0 until extractor.trackCount).map(extractor::getTrackFormat)
+                .first { it.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
+            return stackPictureWindows(minOf(format.getLong(MediaFormat.KEY_DURATION), file.durationMs * 1_000L),
+                StackPictureSearch.WIDE).single().endUs
+        } finally {
+            extractor.release()
+        }
+    }
+}
+GA_WIDER_USER_PROBE_END */
 
 /* GA_STACK_FLOW_PATCH_BEGIN
 diff --git a/greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt b/greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt

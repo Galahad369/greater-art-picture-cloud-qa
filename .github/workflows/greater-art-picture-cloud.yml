@@ -17,6 +17,7 @@ on:
           - decoder-image-surface
           - wider-reuse
           - wider-partial
+          - wider-user-flow
           - wider-playback
           - review-freshness
           - stack-flow
