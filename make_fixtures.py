@@ -1,6 +1,7 @@
 """Make only generated H.264 pictures; this tool never reads local media."""
 import argparse
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -25,23 +26,24 @@ def pictures(seed, count):
     return b"".join(scene * 4 for scene in scenes)[:count * GRID]
 
 
-def encode(path, raw, profile):
+def encode(path, raw, profile, fps=FPS, reordered=False):
     if len(raw) % GRID:
         raise ValueError("Pictures must be complete")
     width, height, _ = profile
     preset = ["-preset", "ultrafast"] if profile == HD else []
+    codec_profile = ["-profile:v", "main", "-bf", "2"] if reordered else ["-profile:v", "baseline"]
     subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-n",
         "-f", "rawvideo", "-pixel_format", "gray", "-video_size", "16x16",
-        "-framerate", str(FPS), "-i", "pipe:0", "-an",
+        "-framerate", str(fps), "-i", "pipe:0", "-an",
         "-filter_threads", "1", "-vf", f"scale={width}:{height}:flags=neighbor,format=yuv420p",
-        "-c:v", "libx264", "-threads", "1", *preset, "-profile:v", "baseline", "-crf", "16",
+        "-c:v", "libx264", "-threads", "1", *preset, *codec_profile, "-crf", "16",
         "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-movflags", "+faststart",
         str(path),
     ], input=raw, check=True, timeout=180)
 
 
-def check_video(path, count, profile):
+def check_video(path, count, profile, fps=FPS):
     width, height, _ = profile
     info = json.loads(subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
@@ -50,13 +52,13 @@ def check_video(path, count, profile):
     ], timeout=20))
     stream, = info["streams"]
     expected = {"codec_name": "h264", "width": width, "height": height,
-                "avg_frame_rate": "24/1", "nb_read_packets": str(count)}
+                "avg_frame_rate": f"{fps}/1", "nb_read_packets": str(count)}
     if stream != expected:
         raise ValueError(f"{path.name}: wrong codec, size, rate or packet count: {stream}")
 
 
-def decode_checked(path, count, profile):
-    check_video(path, count, profile)
+def decode_checked(path, count, profile, fps=FPS):
+    check_video(path, count, profile, fps)
     raw = subprocess.check_output([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "1",
         "-i", str(path), "-map", "0:v:0", "-an", "-filter_threads", "1",
@@ -241,6 +243,86 @@ def generate_playback(out, profile):
     print("playback.mp4: verified independent 1080p motion fixture")
 
 
+def generate_wider_fixtures(out):
+    out.mkdir()
+    fps, frames = 60, 2166  # 36.1 s: reset the Quick sampling grid off the Wider phase.
+    delay = 27 * fps
+    source = pictures(1917, frames)
+    far = pictures(4860, delay) + source
+    encode(out / "reference.mp4", source, SMALL, fps=fps, reordered=True)
+    encode(out / "shift-27s.mp4", far, SMALL, fps=fps, reordered=True)
+    a = decode_checked(out / "reference.mp4", frames, SMALL, fps)
+    b = decode_checked(out / "shift-27s.mp4", frames + delay, SMALL, fps)
+    correct = mean_pixel_difference(a, b[delay * GRID:])
+    wrong = mean_pixel_difference(a[:-4 * GRID], b[(delay + 4) * GRID:])
+    if correct > 6 or wrong < 30:
+        raise ValueError(f"60 fps shift control failed (correct={correct:.2f}, wrong={wrong:.2f})")
+    pts = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "packet=pts", "-of", "csv=p=0", str(out / "reference.mp4"),
+    ], text=True, timeout=20)
+    times = [int(t.strip()) for t in pts.splitlines() if t.strip()]
+    if len(times) != frames or not any(a > b for a, b in zip(times, times[1:])):
+        raise ValueError("60 fps control must actually include reordered packets")
+    print(f"WIDER_60FPS_CONTROL=PASS frames={frames} delay_frames={delay} correct={correct:.2f} wrong={wrong:.2f}")
+
+
+def wider_observation_source(source):
+    """Add observation hooks to a copy of the exact pinned decoder."""
+    def replace(before, after):
+        nonlocal source
+        if source.count(before) != 1:
+            raise ValueError("Wider overlay does not match the pinned source")
+        source = source.replace(before, after, 1)
+
+    for result in ("StackPictureReadResult", "StackPictureSamples"):
+        replace(f"        allowLocalAvc: Boolean = true,\n    ): {result} {{",
+                f"        allowLocalAvc: Boolean = true,\n"
+                f"        cloudRaw: CloudRawPictureRead? = null,\n    ): {result} {{")
+    replace("decode(file, search, reference, allowLocalAvc)",
+            "decode(file, search, reference, allowLocalAvc, cloudRaw)")
+    replace("val windows = if (reference == null)", "val windows = cloudRaw?.windows ?: if (reference == null)")
+    replace("val windowFrames = ArrayList<StackPictureFrame>()",
+            "val windowFrames = ArrayList<StackPictureFrame>()\n"
+            "                val cloudAttempt = cloudRaw?.let { CloudRawPictureAttempt(window, it.rawOnly) }")
+    replace("windowFrames, batchBuffers = useLocal)\n                    ) throw IncompleteLocalDecode()",
+            "windowFrames, batchBuffers = useLocal, cloudAttempt = cloudAttempt)\n"
+            "                    ) throw IncompleteLocalDecode()\n"
+            "                    if (cloudAttempt != null) requireNotNull(cloudRaw).blocks += cloudAttempt")
+    replace("        batchBuffers: Boolean,\n    ): Boolean {",
+            "        batchBuffers: Boolean,\n        cloudAttempt: CloudRawPictureAttempt?,\n    ): Boolean {")
+    replace("val submittedTimes = if (batchBuffers)", "val submittedTimes = if (batchBuffers || cloudAttempt != null)")
+    replace("val returnedTimes = if (batchBuffers)", "val returnedTimes = if (batchBuffers || cloudAttempt != null)")
+    replace("            if (!inputDone) {\n                if (time in start until end)",
+            "            if (!inputDone) {\n                if (cloudAttempt != null) cloudAttempt.packets++\n"
+            "                if (time in start until end)")
+    replace("                    sampler.offer(time - clipStartUs, luma)",
+            "                    cloudAttempt?.retain(time - clipStartUs, luma)\n"
+            "                    if (cloudAttempt?.rawOnly != true) sampler.offer(time - clipStartUs, luma)")
+    replace("(!batchBuffers || stackPictureOutputComplete(requireNotNull(submittedTimes), requireNotNull(returnedTimes)))",
+            "(submittedTimes == null || stackPictureOutputComplete(submittedTimes, requireNotNull(returnedTimes)))")
+    source += """
+
+// Generated diagnostic types, only in this disposable checkout.
+internal class CloudRawPictureRead(
+    val windows: List<StackPictureWindow>? = null,
+    val rawOnly: Boolean = false,
+) {
+    val blocks = ArrayList<CloudRawPictureAttempt>()
+}
+internal class CloudRawPictureAttempt(val window: StackPictureWindow, val rawOnly: Boolean) {
+    val frames = ArrayList<CloudRawPicture>()
+    var packets = 0
+    fun retain(timeUs: Long, luma: FloatArray) {
+        check(frames.size < 16_000)
+        frames += CloudRawPicture(timeUs, ByteArray(luma.size) { luma[it].toInt().toByte() })
+    }
+}
+internal data class CloudRawPicture(val timeUs: Long, val luma: ByteArray)
+"""
+    return source
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="New fixture directory or existing benchmark log")
@@ -251,7 +333,23 @@ def main():
     parser.add_argument("--hd", action="store_true", help="Use the 1080p active-playback profile")
     parser.add_argument("--reference-only", action="store_true", help="Only generate the 1080p reference and motion video")
     parser.add_argument("--companion-probe", action="store_true", help="Generate the +500 ms and conflicting-cut companions")
+    parser.add_argument("--wider-fixtures", action="store_true", help="Generate the 60 fps off-phase Wider control")
+    parser.add_argument("--overlay-wider", action="store_true", help="Instrument the disposable decoder for raw frame parity")
     args = parser.parse_args()
+    if args.overlay_wider:
+        if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+            parser.error("The Wider overlay is restricted to a disposable GitHub runner")
+        expected = (Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art/app/src/main/"
+                    "java/com/local/listentomusic/playback/StackPictureAlign.kt")
+        if args.directory.resolve() != expected:
+            parser.error("The Wider overlay expects the staged decoder source only")
+        src = args.directory.read_text(encoding="utf-8")
+        args.directory.write_text(wider_observation_source(src), encoding="utf-8")
+        print("WIDER_OBSERVATION_OVERLAY=READY (disposable checkout only)")
+        return
+    if args.wider_fixtures:
+        generate_wider_fixtures(args.directory)
+        return
     if args.compare_workers:
         compare_workers(args.directory, args.hd)
         return

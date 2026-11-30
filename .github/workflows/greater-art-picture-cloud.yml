@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Synthetic smoke, worker trials, or 1080p reference and companion decoder comparisons
+        description: Synthetic smoke, worker and decoder trials, or Wider frame-reuse parity
         type: choice
         options:
           - smoke
@@ -12,6 +12,7 @@ on:
           - workers-hd
           - decoder-reference
           - decoder-companions
+          - wider-reuse
         default: smoke
 
 permissions:

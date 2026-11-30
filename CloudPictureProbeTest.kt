@@ -478,3 +478,192 @@ class CloudPictureProbeTest {
         assertEquals(expectedUs, requireNotNull(match).offsetUs, 2_000.0)
     }
 }
+
+// GA_CLOUD_WIDER_ONLY
+/** Runs only with the raw-frame hooks in the disposable GitHub checkout. */
+class CloudWiderReuseProbeTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private val files = mutableListOf<File>()
+    private val engine get() = StackPictureAlign(instrumentation.targetContext)
+
+    @Before fun requireSyntheticEmulator() {
+        assertEquals("generated-only", InstrumentationRegistry.getArguments().getString("gaCloudPicture"))
+        assertEquals("ranchu", Build.HARDWARE)
+        assertEquals("x86_64", Build.SUPPORTED_ABIS.first())
+        assertEquals(36, Build.VERSION.SDK_INT)
+    }
+
+    @After fun removeOnlyGeneratedCopies() {
+        for (file in files) assertTrue("Remove test-owned copy", file.delete())
+    }
+
+    @Test fun widerReuseHighCadence(): Unit = runBlocking {
+        val reference = fixture("wider60/reference.mp4", 36_100)
+        val companion = fixture("wider60/shift-27s.mp4", 63_100)
+        val (seed, copySeed) = withTimeout(45_000L) {
+            val primary = read(reference, StackPictureSearch.QUICK)
+            primary to read(companion, StackPictureSearch.QUICK, primary.samples.windows)
+        }
+        val full = read(reference, StackPictureSearch.WIDE)
+        val copy = read(companion, StackPictureSearch.WIDE)
+        val reused = fillGaps(reference, seed)
+        val copyReused = fillGaps(companion, copySeed)
+        qualify("60fps-reference", full, reused, seed)
+        qualify("60fps-delayed", copy, copyReused, copySeed)
+        val fullTimes = full.samples.frames.map { it.timeUs }.toHashSet()
+        val wrong = seed.samples.frames.count { it.timeUs !in fullTimes }
+        assertTrue("Copying the Quick sampler's output should fail this control", wrong > 0)
+        val baseline = offset(full.samples.frames, copy.samples.frames)
+        val candidate = offset(reused.frames, copyReused.frames)
+        assertEquals(27_000_000.0, baseline, 2_000.0)
+        assertEquals("Keep the complete Wider result", baseline, candidate, 0.0)
+        Log.i("GA-CloudWide", "WIDER_OFF_PHASE_PASS notInWide=$wrong baselineUs=$baseline reusedUs=$candidate")
+    }
+
+    @Test fun widerReuseHd(): Unit = runBlocking {
+        val order = requireNotNull(InstrumentationRegistry.getArguments().getString("gaWiderOrder"))
+        check(order == "continuous" || order == "reuse")
+        val file = fixture("hd/reference.mp4", 72_000)
+        val seed = withTimeout(45_000L) { read(file, StackPictureSearch.QUICK, local = true) }
+        assertEquals("Exercise the existing local Quick route", "c2.android.avc.decoder", seed.samples.decoderNames.single())
+        val full: Read
+        val reused: Retry
+        if (order == "continuous") {
+            full = read(file, StackPictureSearch.WIDE)
+            reused = fillGaps(file, seed)
+        } else {
+            reused = fillGaps(file, seed)
+            full = read(file, StackPictureSearch.WIDE)
+        }
+        assertEquals("Use the same existing platform route for both Wider arms",
+            full.samples.decoderNames, reused.gaps.samples.decoderNames)
+        assertEquals(1728, full.samples.frames.size)
+        qualify("hd-$order-first", full, reused, seed)
+    }
+
+    private data class Read(val samples: StackPictureSamples, val trace: CloudRawPictureRead, val ms: Long) {
+        val packets get() = trace.blocks.sumOf { it.packets }
+    }
+
+    private data class Retry(
+        val gaps: Read,
+        val blocks: List<CloudRawPictureAttempt>,
+        val frames: List<StackPictureFrame>,
+        val ms: Long,
+    )
+
+    private suspend fun read(
+        file: MediaFile,
+        search: StackPictureSearch,
+        ref: List<StackPictureWindow>? = null,
+        local: Boolean = false,
+        trace: CloudRawPictureRead = CloudRawPictureRead(),
+    ): Read {
+        val started = SystemClock.elapsedRealtime()
+        val result = engine.readSamples(file, search, ref, allowLocalAvc = local, cloudRaw = trace)
+        val ms = SystemClock.elapsedRealtime() - started
+        val ready = (result as? StackPictureReadResult.Ready)?.samples ?: error("Incomplete raw read: $result")
+        check(ready.fallbackWindows.isEmpty()) { "Do not count codec fallback as a compared trial" }
+        assertEquals(ready.windows, trace.blocks.map { it.window })
+        assertTrue("Trace actual decoded pictures", trace.blocks.all { it.frames.isNotEmpty() && it.packets > 0 })
+        return Read(ready, trace, ms)
+    }
+
+    private suspend fun fillGaps(file: MediaFile, seed: Read): Retry {
+        val started = SystemClock.elapsedRealtime()
+        val end = file.durationMs * 1000L
+        var start = 0L
+        val windows = buildList {
+            check(seed.samples.windows.size == 3)
+            for (saved in seed.samples.windows) {
+                check(start < saved.startUs && saved.startUs < saved.endUs && saved.endUs < end)
+                add(StackPictureWindow(start, saved.startUs))
+                start = saved.endUs
+            }
+            add(StackPictureWindow(start, end))
+        }
+        val gaps = read(file, StackPictureSearch.WIDE, trace = CloudRawPictureRead(windows, rawOnly = true))
+        check(gaps.samples.frames.isEmpty()) { "The retry must not sample each gap separately" }
+        val blocks = (seed.trace.blocks + gaps.trace.blocks).sortedBy { it.window.startUs }
+        val frames = ArrayList<StackPictureFrame>()
+        val context = currentCoroutineContext()
+        val sampler = StackPictureNearestSampler(30, end) { timeUs, pixels ->
+            stackPictureFrame(timeUs, pixels)?.let(frames::add)
+        }
+        val pixels = FloatArray(STACK_PICTURE_GRID * STACK_PICTURE_GRID)
+        var boundary = 0L
+        var previous = -1L
+        for (block in blocks) {
+            check(block.window.startUs == boundary)
+            boundary = block.window.endUs
+            for (frame in block.frames) {
+                context.ensureActive()
+                check(frame.timeUs in block.window.startUs until boundary && frame.timeUs > previous)
+                previous = frame.timeUs
+                for (index in pixels.indices) pixels[index] = (frame.luma[index].toInt() and 255).toFloat()
+                sampler.offer(frame.timeUs, pixels)
+            }
+        }
+        check(boundary == end)
+        sampler.finish()
+        return Retry(gaps, blocks, frames, SystemClock.elapsedRealtime() - started)
+    }
+
+    private fun qualify(label: String, full: Read, reused: Retry, seed: Read) {
+        val (rawCount, raw) = rawFingerprint(full.trace.blocks)
+        val (reusedCount, reusedRaw) = rawFingerprint(reused.blocks)
+        val selected = selectedFingerprint(full.samples.frames)
+        val reusedSelected = selectedFingerprint(reused.frames)
+        Log.i("GA-CloudWide", "case=$label pid=${Process.myPid()} fullMs=${full.ms} reuseMs=${reused.ms} " +
+            "quickMs=${seed.ms} fullPackets=${full.packets} gapPackets=${reused.gaps.packets} " +
+            "quickPackets=${seed.packets} fullRaw=$rawCount reusedRaw=$reusedCount selected=${full.samples.frames.size} " +
+            "seedCodec=${seed.samples.decoderNames.single()} wideCodec=${full.samples.decoderNames.single()} " +
+            "gapCodec=${reused.gaps.samples.decoderNames.single()} raw=$raw rejoinedRaw=$reusedRaw " +
+            "scored=$selected rejoinedScored=$reusedSelected")
+        assertEquals(rawCount, reusedCount)
+        assertEquals("Raw presentation timestamps and luma bytes must match", raw, reusedRaw)
+        assertEquals("Selected and normalized frames must match after every seam", selected, reusedSelected)
+        assertTrue("Wider retry must actually feed fewer packets", reused.gaps.packets < full.packets)
+    }
+
+    private fun rawFingerprint(blocks: List<CloudRawPictureAttempt>): Pair<Int, String> {
+        val hash = MessageDigest.getInstance("SHA-256")
+        val stamp = ByteBuffer.allocate(8)
+        var count = 0
+        for (block in blocks) for (frame in block.frames) {
+            count++
+            stamp.putLong(0, frame.timeUs)
+            hash.update(stamp.array())
+            hash.update(frame.luma)
+        }
+        return count to hash.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+
+    private fun selectedFingerprint(frames: List<StackPictureFrame>): String {
+        val bytes = ByteBuffer.allocate(16 + STACK_PICTURE_GRID * STACK_PICTURE_GRID * 4)
+        val hash = MessageDigest.getInstance("SHA-256")
+        for (frame in frames) {
+            bytes.clear()
+            bytes.putLong(frame.timeUs).putLong(frame.edges)
+            for (pixel in frame.pixels) bytes.putFloat(pixel)
+            hash.update(bytes.array())
+        }
+        return hash.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+
+    private suspend fun offset(primary: List<StackPictureFrame>, companion: List<StackPictureFrame>): Double {
+        val context = currentCoroutineContext()
+        val result = estimateStackPictureOffset(primary, companion, StackPictureSearch.WIDE) { context.ensureActive() }
+        check(result != null && result.confident) { "Wider lost the known far match" }
+        return result.offsetUs
+    }
+
+    private fun fixture(name: String, durationMs: Long): MediaFile {
+        val file = File.createTempFile("ga-cloud-wider-", ".mp4", instrumentation.targetContext.cacheDir)
+        files += file
+        instrumentation.context.assets.open("ga-cloud-picture/$name").use { input ->
+            file.outputStream().use { output -> input.copyTo(output) }
+        }
+        return MediaFile(file.path, name, durationMs, file.length(), file.lastModified(), MediaKind.VIDEO)
+    }
+}

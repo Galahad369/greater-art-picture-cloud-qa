@@ -27,6 +27,7 @@ case "$mode" in
   workers-hd) fixture_options=(); worker_load=hd-playback ;;
   decoder-reference) fixture_options=(); worker_load=off; route_cases=(reference) ;;
   decoder-companions) fixture_options=(); worker_load=off; route_cases=(conflicting matched) ;;
+  wider-reuse) fixture_options=(); worker_load=off ;;
   *) echo "Unsupported probe mode." >&2; exit 2 ;;
 esac
 
@@ -89,14 +90,23 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == wider-reuse ]]; then
   hd_options=(--hd)
-  if [[ $mode == decoder-reference ]]; then hd_options+=(--reference-only); fi
+  if [[ $mode == decoder-reference || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
   if [[ $mode == decoder-companions ]]; then hd_options+=(--companion-probe); fi
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
   sha256sum "$test_assets/hd/"*.mp4
 fi
-install -m 0644 "$kit/CloudPictureProbeTest.kt" "$test_source"
+if [[ $mode == wider-reuse ]]; then
+  python3 -B "$kit/make_fixtures.py" --wider-fixtures "$test_assets/wider60"
+  python3 -B "$kit/make_fixtures.py" --overlay-wider \
+    "$android_project/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt"
+  sha256sum "$test_assets/wider60/"*.mp4
+  install -m 0644 "$kit/CloudPictureProbeTest.kt" "$test_source"
+else
+  # The extra tests depend on observation hooks installed only in Wider mode.
+  sed '/^\/\/ GA_CLOUD_WIDER_ONLY/,$d' "$kit/CloudPictureProbeTest.kt" >"$test_source"
+fi
 sha256sum "$test_assets/"*.mp4
 
 # Build before booting to avoid simultaneous Gradle and emulator memory use.
@@ -214,4 +224,22 @@ if (( ${#route_cases[@]} )); then
       python3 -B "$kit/make_fixtures.py" --compare-routes "$trial_count" --route-case "$route_case" "$scratch/routes.log"
     fi
   done
+fi
+
+if [[ $mode == wider-reuse ]]; then
+  wider_probe='com.local.listentomusic.playback.CloudWiderReuseProbeTest'
+  "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+  if ! run_test wider-60 'OK (1 test)' -e class "$wider_probe#widerReuseHighCadence"; then
+    "$adb" -s "$serial" logcat -d -s 'GA-CloudWide:I' 'GA-StackPictureDecode:I'
+    exit 6
+  fi
+  for order in continuous reuse; do
+    "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+    if ! run_test "wider-hd-$order" 'OK (1 test)' -e class "$wider_probe#widerReuseHd" -e gaWiderOrder "$order"; then
+      "$adb" -s "$serial" logcat -d -s 'GA-CloudWide:I' 'GA-StackPictureDecode:I'
+      exit 6
+    fi
+  done
+  "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudWide:I'
+  echo "WIDER_NATIVE_PARITY_PASS (synthetic fixtures, not an A55 or release gate)"
 fi
