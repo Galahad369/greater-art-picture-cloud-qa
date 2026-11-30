@@ -2445,7 +2445,6 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.local.listentomusic.MainActivity
@@ -2724,7 +2723,7 @@ class CloudDirectAvcStackTest {
         private var failed = false
         val lastVideoMs = AtomicLong()
         private val gaps = AtomicInteger()
-        private val frames = VideoFrameMetadataListener { _, _, _, _ ->
+        private val frames: () -> Unit = {
             val now = SystemClock.elapsedRealtime()
             val last = lastVideoMs.getAndSet(now)
             if (last != 0L && now - last > 250L) gaps.incrementAndGet()
@@ -2749,7 +2748,7 @@ class CloudDirectAvcStackTest {
         }
         fun attach() = onMain {
             window.addOnFrameMetricsAvailableListener(timing, Handler(worker.looper))
-            player.addVideoFrameMetadataListener(frames)
+            CloudDirectStackProbe.onFrame = frames
             player.addListener(state)
         }
         fun snapshot() = onMain {
@@ -2767,7 +2766,7 @@ class CloudDirectAvcStackTest {
             try {
                 onMain {
                     player.removeListener(state)
-                    player.removeVideoFrameMetadataListener(frames)
+                    CloudDirectStackProbe.onFrame = null
                     window.removeOnFrameMetricsAvailableListener(timing)
                 }
             } finally { worker.quitSafely() }

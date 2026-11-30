@@ -1654,10 +1654,19 @@ def direct_stack_sources(kit, decoder, service, reader):
 internal object CloudDirectStackProbe {
     @Volatile var read: (suspend (MediaFile, List<StackPictureWindow>?) -> StackPictureSamples?)? = null
     @Volatile var primary: androidx.media3.exoplayer.ExoPlayer? = null
+    @Volatile var onFrame: (() -> Unit)? = null
 }
 """
     service = require_replace(service, '        player.installVideoDiagnostics("PRIMARY")',
                               '        player.installVideoDiagnostics("PRIMARY")\n        CloudDirectStackProbe.primary = player')
+    service = require_replace(
+        service, "        player.setVideoFrameMetadataListener(com.local.listentomusic.ambient.FrameAmbientPlayback)",
+        """        player.setVideoFrameMetadataListener { ptsUs, releaseNs, format, mediaFormat ->
+            com.local.listentomusic.ambient.FrameAmbientPlayback
+                .onVideoFrameAboutToBeRendered(ptsUs, releaseNs, format, mediaFormat)
+            CloudDirectStackProbe.onFrame?.invoke()
+        }""",
+    )
     service = require_replace(service, "        mediaSession.release()\n        player.release()",
                               "        mediaSession.release()\n        if (CloudDirectStackProbe.primary === player) CloudDirectStackProbe.primary = null\n        player.release()")
     for declaration in ("data class Read(", "fun read(name: String", "fun selectedHash("):
