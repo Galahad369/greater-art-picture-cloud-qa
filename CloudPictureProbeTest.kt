@@ -32,6 +32,7 @@ import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
@@ -1429,6 +1430,67 @@ GA_STACK_FLOW_PATCH_END */
     }
 
 GA_COMPLETE_QUICK_TEST_END */
+
+/* GA_PLATFORM_WORKERS_TEST_BEGIN
+    @Test fun platformQuickWorkersProbe(): Unit = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val workers = requireNotNull(args.getString("gaWorkerCount")).toInt()
+        val pair = requireNotNull(args.getString("gaRoutePair")).toInt()
+        require(workers in 1..2 && pair in 1..5)
+        val reference = fixture("hd/reference.mp4", 72_000)
+        val companions = listOf(
+            fixture("hd/shift-500ms.mp4", 72_500),
+            fixture("hd/shift-250ms.mp4", 72_250),
+            fixture("hd/unrelated.mp4", 72_000),
+            fixture("hd/shift-1000ms.mp4", 73_000),
+            fixture("hd/shift-1500ms.mp4", 73_500),
+        )
+        val playback = PlaybackProbe(fixture("hd/playback.mp4", 72_000))
+        val engine = StackPictureAlign(instrumentation.targetContext)
+        val reads = ConcurrentHashMap<String, Pair<StackPictureReadResult, Long>>()
+        val progress = mutableListOf<Int>()
+        engine.cloudQuickPreferLocal = false
+        engine.cloudQuickWorkers = workers
+        engine.cloudQuickReadObserver = { path, result, elapsed ->
+            check(reads.putIfAbsent(path, result to elapsed) == null)
+        }
+        val receipt = try {
+            playback.start()
+            delay(500)
+            val idleStart = playback.snapshot()
+            delay(2_000)
+            val scanStart = playback.snapshot()
+            val start = SystemClock.elapsedRealtime()
+            val result = engine.estimateAll(reference, companions, StackPictureSearch.QUICK, progress::add)
+            val elapsed = SystemClock.elapsedRealtime() - start
+            val scanEnd = playback.snapshot()
+            val tracks = listOf(reference) + companions
+            val ready = tracks.map { (reads[it.path]?.first as? StackPictureReadResult.Ready)?.samples }
+            val separate = ready.count { clip -> clip != null &&
+                clip.windows.size == 3 && clip.windows.zipWithNext().all { (a, b) -> a.endUs < b.startUs }
+            }
+            val codecs = ready.filterNotNull().flatMap { it.decoderNames }.distinct().sorted().joinToString(",").ifEmpty { "-" }
+            val offsets = companions.joinToString(",") {
+                result.matches[it.path]?.takeIf { match -> match.confident }?.offsetUs.toString()
+            }
+            val failures = tracks.joinToString(",") { result.failures[it.path]?.name ?: "-" }
+            "pair=$pair workers=$workers pid=${Process.myPid()} analysisMs=$elapsed " +
+                "readMs=${reads.values.sumOf { it.second }} referenceMs=${reads[reference.path]?.second ?: 0} " +
+                "progress=${progress.joinToString(",").ifEmpty { "-" }} timeout=${result.quickTimedOut} " +
+                "failures=$failures readAttempts=${reads.size} separate=$separate " +
+                "retained=${ready.joinToString(",") { it?.frames?.size?.toString() ?: "-" }} " +
+                "rawOutputs=${engine.cloudQuickRawOutputs} peak=${engine.cloudQuickPeak} remaining=${engine.cloudQuickActive} " +
+                "fallbacks=${ready.filterNotNull().sumOf { it.fallbackWindows.size }} codec=$codecs " +
+                "evidence=${ready.joinToString(",") { it?.let { sample -> fingerprint(sample, includeCodecs = false) } ?: "-" }} " +
+                "offsetsUs=$offsets source=1920x1080 " +
+                scanStart.reportSince(idleStart, "idle") + " " + scanEnd.reportSince(scanStart, "scan")
+        } finally {
+            playback.close()
+        }
+        Log.i("GA-CloudQuickWorkers", receipt)
+    }
+
+GA_PLATFORM_WORKERS_TEST_END */
 
 /* GA_IMAGE_SURFACE_TEST_BEGIN
     @Test fun imageSurfaceProbe(): Unit = runBlocking {

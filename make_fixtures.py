@@ -560,6 +560,95 @@ def complete_quick_source(source):
     return source
 
 
+def platform_worker_source(source):
+    """Compare the same Quick call with one or two native reads in flight."""
+    source = complete_quick_source(source)
+
+    def replace(before, after):
+        nonlocal source
+        if source.count(before) != 1:
+            raise ValueError("Platform worker overlay does not match the pinned source")
+        source = source.replace(before, after, 1)
+
+    replace("import java.nio.ByteBuffer\n", """import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+""")
+    replace("((StackPictureReadResult, Long) -> Unit)?", "((String, StackPictureReadResult, Long) -> Unit)?")
+    replace("    internal var cloudQuickRawOutputs = 0\n        private set", """    internal var cloudQuickWorkers = 1
+    private val cloudQuickOutputs = AtomicInteger()
+    private val cloudQuickDecoding = AtomicInteger()
+    private val cloudQuickMax = AtomicInteger()
+    internal val cloudQuickRawOutputs get() = cloudQuickOutputs.get()
+    internal val cloudQuickActive get() = cloudQuickDecoding.get()
+    internal val cloudQuickPeak get() = cloudQuickMax.get()""")
+    replace("        reference: List<StackPictureWindow>? = null): StackPictureReadResult {",
+            "        reference: List<StackPictureWindow>? = null, ownsPermit: Boolean = false): StackPictureReadResult {")
+    replace("return readSamples(file, search, reference, allowLocalAvc = cloudQuickPreferLocal).also {",
+            "return readSamples(file, search, reference, allowLocalAvc = cloudQuickPreferLocal, cloudOwnsWorkerPermit = ownsPermit).also {")
+    replace("observer(it, SystemClock.elapsedRealtime() - start)",
+            "observer(file.path, it, SystemClock.elapsedRealtime() - start)")
+    begin = "            for ((index, file) in companions.withIndex()) {\n"
+    end = "\n        }\n        val timedOut"
+    if source.count(begin) != 1 or source.count(end) != 1:
+        raise ValueError("Missing exact serial Quick loop")
+    start_at = source.index(begin)
+    loop = source[start_at:source.index(end, start_at)]
+    read = "when (val read = cloudQuickRead(file, search, reference.windows))"
+    if loop.count(read) != 1:
+        raise ValueError("Missing exact companion read")
+    loop = loop.replace(read, "when (val read = pending?.get(index)?.await() ?: cloudQuickRead(file, search, reference.windows))")
+    source = source[:start_at] + """            coroutineScope {
+                val pending = if (cloudQuickWorkers == 2 && cloudQuickReadObserver != null && search == StackPictureSearch.QUICK) {
+                    val gate = Semaphore(2)
+                    companions.map { file ->
+                        async { gate.withPermit { cloudQuickRead(file, search, reference.windows, ownsPermit = true) } }
+                    }
+                } else null
+""" + "\n".join("    " + line for line in loop.splitlines()) + "\n            }" + source[source.index(end, start_at):]
+    replace("""        allowLocalAvc: Boolean = true,
+    ): StackPictureReadResult {""", """        allowLocalAvc: Boolean = true,
+        cloudOwnsWorkerPermit: Boolean = false,
+    ): StackPictureReadResult {""")
+    replace("""            withContext(Dispatchers.IO) {
+                OfflineAnalysisBudget.mutex.withLock {
+                    acquired()
+                    try {
+""", """            withContext(Dispatchers.IO) {
+                suspend fun readNative(): StackPictureReadResult {
+                    acquired()
+                    return try {
+""")
+    replace("""                    }
+                }
+            }
+        }
+        val result = read ?: StackPictureReadResult.Failed(requireNotNull(timeout))""", """                    }
+                }
+                if (cloudOwnsWorkerPermit) readNative() else OfflineAnalysisBudget.mutex.withLock { readNative() }
+            }
+        }
+        val result = read ?: StackPictureReadResult.Failed(requireNotNull(timeout))""")
+    replace("cloudQuickRawOutputs++", "cloudQuickOutputs.incrementAndGet()")
+    begin = "        while (!outputDone) {\n            if (batchBuffers)"
+    end = "        sampler.finish()\n"
+    if source.count(begin) != 1 or source.count(end) != 1:
+        raise ValueError("Missing exact native feed and drain loop")
+    start_at = source.index(begin)
+    end_at = source.index(end, start_at)
+    loop = source[start_at:end_at]
+    return source[:start_at] + """        val observe = cloudQuickReadObserver != null
+        if (observe) cloudQuickMax.accumulateAndGet(cloudQuickDecoding.incrementAndGet()) { a, b -> maxOf(a, b) }
+        try {
+""" + "".join("    " + line for line in loop.splitlines(keepends=True)) + """        } finally {
+            if (observe) cloudQuickDecoding.decrementAndGet()
+        }
+""" + source[end_at:]
+
+
 def image_surface_source(source):
     """Use Android's YUV ImageReader as an alternate offscreen output."""
     source = complete_quick_source(source)
@@ -659,7 +748,7 @@ private class CloudStackImageReader(width: Int, height: Int) : AutoCloseable {
 """
 
 
-def prepare_complete_quick(decoder, image_reader=False):
+def prepare_complete_quick(decoder, image_reader=False, platform_workers=False):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("Complete Quick tests run only in the disposable GitHub runner")
     project = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source/greater-art"
@@ -668,26 +757,32 @@ def prepare_complete_quick(decoder, image_reader=False):
         raise ValueError("Expected the staged decoder source only")
     test = project / f"app/src/androidTest/java/{package}/CloudPictureProbeTest.kt"
     kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
-    label = "IMAGE_SURFACE_TEST" if image_reader else "COMPLETE_QUICK_TEST"
+    label, overlay = ("IMAGE_SURFACE_TEST", image_surface_source) if image_reader else (
+        ("PLATFORM_WORKERS_TEST", platform_worker_source) if platform_workers
+        else ("COMPLETE_QUICK_TEST", complete_quick_source)
+    )
     start, end = f"/* GA_{label}_BEGIN\n", f"\nGA_{label}_END */"
     if kit.count(start) != 1 or kit.count(end) != 1:
         raise ValueError("Missing or duplicate complete Quick test")
     body = kit.split(start, 1)[1].split(end, 1)[0]
     tests = test.read_text(encoding="utf-8")
     anchor = "    @Test fun quickWorkerProbe"
-    if tests.count(anchor) != 1 or "fun completeQuickRouteProbe" in tests or "fun imageSurfaceProbe" in tests:
+    if tests.count(anchor) != 1 or any(name in tests for name in (
+        "fun completeQuickRouteProbe", "fun imageSurfaceProbe", "fun platformQuickWorkersProbe",
+    )):
         raise ValueError("Unexpected staged test source")
-    overlay = image_surface_source if image_reader else complete_quick_source
     overlaid = overlay(decoder.read_text(encoding="utf-8"))
     decoder.write_text(overlaid, encoding="utf-8")
     test.write_text(tests.replace(anchor, body + anchor, 1), encoding="utf-8")
 
 
-def compare_complete_quick(log, pairs):
+def compare_complete_quick(log, pairs, platform_workers=False):
     rows = bench_rows(log)
-    expected_order = [(pair, route) for pair in range(1, pairs + 1)
-                      for route in (("local", "platform") if pair % 2 else ("platform", "local"))]
-    if ([(int(row["pair"]), row["route"]) for row in rows] != expected_order
+    axis = "workers" if platform_workers else "route"
+    choices = ("1", "2") if platform_workers else ("local", "platform")
+    expected_order = [(pair, arm) for pair in range(1, pairs + 1)
+                      for arm in (choices if pair % 2 else choices[::-1])]
+    if ([(int(row["pair"]), row[axis]) for row in rows] != expected_order
             or len({row["pid"] for row in rows}) != len(rows)):
         raise ValueError("Missing, repeated or non-alternating process-cold Quick trials")
     qualified = True
@@ -699,39 +794,48 @@ def compare_complete_quick(log, pairs):
             observed == "null" if target is None else observed != "null" and abs(float(observed) - target) <= 2_000
             for observed, target in zip(offsets, nominal, strict=True)
         )
-        retained = [] if row["retained"] == "-" else [int(count) for count in row["retained"].split(",")]
+        retained = [0 if count == "-" else int(count) for count in row["retained"].split(",")]
         hashes = row["evidence"].split(",")
         validate_playback(row)
+        if platform_workers:
+            # Sum of overlapping read durations is not a wall-time component.
+            times_valid = (0 < int(row["referenceMs"]) <= int(row["analysisMs"])
+                           and int(row["readMs"]) >= int(row["referenceMs"]))
+            mode_valid = (row["peak"] == row["workers"] and row["remaining"] == "0"
+                          and row["codec"] == expected_codec["platform"] and row["failures"] == "-,-,-,-,-,-")
+        else:
+            times_valid = (int(row["readMs"]) > 0 and int(row["nonReadMs"]) >= 0
+                           and int(row["readMs"]) + int(row["nonReadMs"]) == int(row["analysisMs"]))
+            mode_valid = row["codec"] == expected_codec[row["route"]] and row["failures"] == "-"
         complete = (row["progress"] == "0,1,2,3,4,5" and row["readAttempts"] == "6"
-                    and row["timeout"] == "false" and row["failures"] == "-" and row["source"] == "1920x1080"
+                    and row["timeout"] == "false" and row["source"] == "1920x1080"
                     and row["separate"] == "6" and row["fallbacks"] == "0"
-                    and row["codec"] == expected_codec[row["route"]]
+                    and times_valid and mode_valid
                     and matches and len(retained) == 6 and all(count > 0 for count in retained)
                     and len(hashes) == 6 and all(re.fullmatch(r"[a-f0-9]{64}", digest) for digest in hashes)
                     and int(row["rawOutputs"]) >= sum(retained)
-                    and 0 < int(row["analysisMs"]) <= 45_000
-                    and int(row["readMs"]) > 0 and int(row["nonReadMs"]) >= 0
-                    and int(row["readMs"]) + int(row["nonReadMs"]) == int(row["analysisMs"]))
-        print(f"QUICK_FULL_TRIAL pair={row['pair']} route={row['route']} qualified={complete} "
+                    and 0 < int(row["analysisMs"]) <= 45_000)
+        overlap = f" peak={row['peak']} remaining={row['remaining']}" if platform_workers else ""
+        print(f"QUICK_FULL_TRIAL pair={row['pair']} {axis}={row[axis]} qualified={complete}{overlap} "
               f"analysisMs={row['analysisMs']} progress={row['progress']} timeout={row['timeout']} "
               f"failures={row['failures']} codec={row['codec']} offsetsUs={row['offsetsUs']} "
               f"rawOutputs={row['rawOutputs']} retained={row['retained']}")
         qualified &= complete
     if not qualified:
         raise ValueError("A full six-clip Quick arm did not qualify; no speedup can be inferred")
-    parity_fields = ("evidence", "retained", "offsetsUs")
+    parity_fields = ("evidence", "retained", "offsetsUs") + (("rawOutputs",) if platform_workers else ())
     if any(any(row[key] != rows[0][key] for key in parity_fields) for row in rows[1:]):
         raise ValueError("Decoder routes or trials did not retain identical picture evidence and offsets")
     print(f"QUICK_FULL_IDENTICAL_EVIDENCE_PAIRS={pairs}")
     if pairs == 5:
         medians = {}
-        for route in ("local", "platform"):
-            arm = [row for row in rows if row["route"] == route]
+        for name in choices:
+            arm = [row for row in rows if row[axis] == name]
             times = [int(row["analysisMs"]) for row in arm]
-            medians[route] = median(times)
-            print(f"QUICK_FULL_TIMING route={route} medianMs={medians[route]} slowestMs={max(times)}")
-            print_playback(arm, f"quick-full-{route}")
-        gain = 100 * (1 - medians["platform"] / medians["local"])
+            medians[name] = median(times)
+            print(f"QUICK_FULL_TIMING {axis}={name} medianMs={medians[name]} slowestMs={max(times)}")
+            print_playback(arm, f"quick-full-{name}")
+        gain = 100 * (1 - medians[choices[1]] / medians[choices[0]])
         print(f"QUICK_FULL_REDUCTION_PCT={gain:.2f} target20={'MET' if gain >= 20 else 'NOT_MET'}")
 
 
@@ -832,6 +936,8 @@ def main():
     parser.add_argument("--verify-wider-partial", action="store_true", help="Check native receipts after an interrupted Quick window")
     parser.add_argument("--prepare-complete-quick", action="store_true", help="Add observation hooks in disposable Quick decoder")
     parser.add_argument("--compare-complete-quick", type=int, choices=[1, 5], help="Qualify whole-scan evidence")
+    parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
+    parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
     parser.add_argument("--prepare-image-surface", action="store_true", help="Stage the disposable ImageReader test")
     parser.add_argument("--compare-image-surface", choices=["matched", "conflicting"], help="Compare equal-frame ImageReader evidence")
     parser.add_argument("--surface-pairs", type=int, choices=[1, 2], default=1, help="Cold comparison pairs expected for this case")
@@ -844,6 +950,12 @@ def main():
         return
     if args.compare_complete_quick:
         compare_complete_quick(args.directory, args.compare_complete_quick)
+        return
+    if args.prepare_platform_workers:
+        prepare_complete_quick(args.directory, platform_workers=True)
+        return
+    if args.compare_platform_workers:
+        compare_complete_quick(args.directory, args.compare_platform_workers, platform_workers=True)
         return
     if args.prepare_image_surface:
         prepare_complete_quick(args.directory, image_reader=True)

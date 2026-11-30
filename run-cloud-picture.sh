@@ -28,6 +28,7 @@ case "$mode" in
   decoder-reference) fixture_options=(); worker_load=off; route_cases=(reference) ;;
   decoder-companions) fixture_options=(); worker_load=off; route_cases=(conflicting matched) ;;
   decoder-complete-quick) fixture_options=(); worker_load=off ;;
+  decoder-platform-workers) fixture_options=(); worker_load=off ;;
   decoder-image-surface) fixture_options=(); worker_load=off ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
@@ -130,7 +131,7 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-image-surface || $mode == wider-reuse || $mode == wider-partial || $mode == wider-playback || $mode == stack-flow ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface || $mode == wider-reuse || $mode == wider-partial || $mode == wider-playback || $mode == stack-flow ]]; then
   hd_options=(--hd)
   if [[ $mode == decoder-reference || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
   if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-partial || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
@@ -153,9 +154,10 @@ else
   # The extra tests depend on observation hooks installed only in Wider mode.
   sed '/^\/\/ GA_CLOUD_WIDER_ONLY/,$d' "$kit/CloudPictureProbeTest.kt" >"$test_source"
 fi
-if [[ $mode == decoder-complete-quick || $mode == decoder-image-surface ]]; then
+if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $mode == decoder-image-surface ]]; then
   decoder_source='greater-art/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt'
   stage=--prepare-complete-quick
+  if [[ $mode == decoder-platform-workers ]]; then stage=--prepare-platform-workers; fi
   if [[ $mode == decoder-image-surface ]]; then stage=--prepare-image-surface; fi
   python3 -B "$kit/make_fixtures.py" "$stage" "$source_root/$decoder_source"
   [[ $(git -C "$source_root" diff --name-only) == "$decoder_source" ]]
@@ -254,16 +256,24 @@ if [[ $mode == decoder-image-surface ]]; then
   exit 0
 fi
 
-if [[ $mode == decoder-complete-quick ]]; then
+if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers ]]; then
+  arm_first=local arm_second=platform
+  test_method=completeQuickRouteProbe comparison=--compare-complete-quick
+  arm_arg=gaDecoderRoute log_tag=GA-CloudQuickFull
+  if [[ $mode == decoder-platform-workers ]]; then
+    arm_first=1 arm_second=2
+    test_method=platformQuickWorkersProbe comparison=--compare-platform-workers
+    arm_arg=gaWorkerCount log_tag=GA-CloudQuickWorkers
+  fi
   quick_log() {
-    "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudQuickFull:I' | tr -d '\r' | tee "$scratch/quick-full.log"
+    "$adb" -s "$serial" logcat -d -v raw -s "$log_tag:I" | tr -d '\r' | tee "$scratch/quick-full.log"
   }
   for pair in 1 2 3 4 5; do
-    if (( pair % 2 )); then order=(local platform); else order=(platform local); fi
-    for route in "${order[@]}"; do
+    if (( pair % 2 )); then order=("$arm_first" "$arm_second"); else order=("$arm_second" "$arm_first"); fi
+    for arm in "${order[@]}"; do
       "$adb" -s "$serial" shell am force-stop com.local.listentomusic
-      if ! run_test "full-quick-$pair-$route" 'OK (1 test)' -e class "$probe#completeQuickRouteProbe" \
-        -e gaRoutePair "$pair" -e gaDecoderRoute "$route"; then
+      if ! run_test "full-quick-$pair-$arm" 'OK (1 test)' -e class "$probe#$test_method" \
+        -e gaRoutePair "$pair" -e "$arm_arg" "$arm"; then
         quick_log
         "$adb" -s "$serial" logcat -d -s 'GA-StackPictureDecode:I' 'GA-CloudCleanup:I' 'AndroidRuntime:E'
         exit 6
@@ -273,7 +283,7 @@ if [[ $mode == decoder-complete-quick ]]; then
     # if this six-clip workload qualifies for the five-pair comparison.
     if (( pair == 1 || pair == 5 )); then
       quick_log
-      python3 -B "$kit/make_fixtures.py" --compare-complete-quick "$pair" "$scratch/quick-full.log"
+      python3 -B "$kit/make_fixtures.py" "$comparison" "$pair" "$scratch/quick-full.log"
     fi
   done
   exit 0
