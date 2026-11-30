@@ -224,6 +224,7 @@ if [[ $mode == stack-flow ]]; then
     "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudStackFlow:I' | tr -d '\r' | tee "$scratch/stack-flow.log"
   }
   "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+  printf 'INSTRUMENTATION_BEGIN label=stack-baseline\n'
   if timeout 240s "$adb" -s "$serial" shell am instrument -w -e gaCloudPicture generated-only \
     -e class "$stack_test" "$component" | tr -d '\r' | tee "$scratch/stack-baseline.txt"; then
     :
@@ -231,8 +232,12 @@ if [[ $mode == stack-flow ]]; then
     status=$?
     [[ $status == 1 ]]
   fi
-  grep -Fq 'java.lang.AssertionError: Picture scan paused Stack playback' "$scratch/stack-baseline.txt"
-  grep -Eq 'Tests run: 1, +Failures: 1' "$scratch/stack-baseline.txt"
+  if ! grep -Fq 'java.lang.AssertionError: Picture scan paused Stack playback' "$scratch/stack-baseline.txt" ||
+     ! grep -Eq 'Tests run: 1, +Failures: 1' "$scratch/stack-baseline.txt"; then
+    "$adb" -s "$serial" logcat -d -s 'GA-CloudStackFlow:I' 'GA-StackPictureDecode:I' 'ExoPlayerImplInternal:E' 'AndroidRuntime:E'
+    echo 'STACK_FLOW_BASELINE=UNQUALIFIED' >&2
+    exit 6
+  fi
   stack_log
   python3 -B "$kit/make_fixtures.py" --verify-stack-flow baseline "$scratch/stack-flow.log"
 

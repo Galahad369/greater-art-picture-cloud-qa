@@ -951,12 +951,16 @@ GA_REVIEW_PATCH_END */
 package com.local.listentomusic.playback
 
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
 import android.view.PixelCopy
 import android.view.SurfaceView
@@ -982,10 +986,10 @@ import androidx.media3.ui.PlayerView
 import androidx.test.platform.app.InstrumentationRegistry
 import com.local.listentomusic.data.AppLanguage
 import com.local.listentomusic.data.OfflineAnalysisBudget
+import com.local.listentomusic.data.mediaReadable
 import com.local.listentomusic.model.MediaFile
 import com.local.listentomusic.model.MediaKind
 import com.local.listentomusic.ui.StackScreen
-import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -1000,15 +1004,12 @@ class CloudStackPictureFlowTest {
     @get:Rule val compose = createComposeRule()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
-    private val owned = mutableListOf<File>()
+    private val owned = mutableListOf<Uri>()
     private lateinit var surface: SurfaceView
 
     @Test fun pictureScanKeepsVideoMovingAndAppliesOnlyTheReviewedOffset() {
         check(InstrumentationRegistry.getArguments().getString("gaCloudPicture") == "generated-only")
         check(Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64" && Build.VERSION.SDK_INT == 36)
-        val primary = fixture("reference.mp4", 72_000)
-        val copy = fixture("shift-500ms.mp4", 72_500)
-        val files = listOf(primary, copy)
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         val controller = MediaController.Builder(context, token).buildAsync().get(15, TimeUnit.SECONDS)
         val watch = AtomicBoolean(false)
@@ -1019,6 +1020,10 @@ class CloudStackPictureFlowTest {
             }
         }
         try {
+            val primary = fixture("reference.mp4", 72_000)
+            val copy = fixture("shift-500ms.mp4", 72_500)
+            val files = listOf(primary, copy)
+            check(files.all { mediaReadable(context, it) }) { "Stack test clips are not readable" }
             compose.setContent {
                 MaterialTheme {
                     Column(Modifier.fillMaxSize()) {
@@ -1042,7 +1047,8 @@ class CloudStackPictureFlowTest {
             }
             onMain {
                 controller.addListener(listener)
-                check(StackPlayback.start(files)) { "The real Stack service did not start" }
+                check(StackPlayback.startCommand != null) { "Playback service has no Stack command" }
+                check(StackPlayback.start(files)) { "Stack refused the two readable MediaStore clips" }
             }
             awaitPlaying(controller, primary)
             Thread.sleep(500)
@@ -1103,7 +1109,7 @@ class CloudStackPictureFlowTest {
                 controller.release()
             }
             context.stopService(Intent(context, PlaybackService::class.java))
-            for (file in owned) check(file.delete())
+            for (uri in owned) check(context.contentResolver.delete(uri, null, null) == 1)
         }
     }
 
@@ -1171,12 +1177,24 @@ class CloudStackPictureFlowTest {
     }
 
     private fun fixture(name: String, durationMs: Long): MediaFile {
-        val file = File.createTempFile("ga-stack-flow-", ".mp4", context.cacheDir)
-        owned += file
-        instrumentation.context.assets.open("ga-cloud-picture/stack-flow/$name").use { input ->
-            file.outputStream().use { output -> input.copyTo(output) }
+        // Stack accepts authorized content URIs, but local files must be inside Download.
+        val resolver = context.contentResolver
+        val uri = requireNotNull(resolver.insert(
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+            ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "ga-stack-flow-$name")
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/GaCloudStack")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            },
+        )) { "Could not register a generated Stack clip" }
+        owned += uri
+        val size = instrumentation.context.assets.open("ga-cloud-picture/stack-flow/$name").use { input ->
+            requireNotNull(resolver.openOutputStream(uri)).use { output -> input.copyTo(output) }
         }
-        return MediaFile(file.path, name, durationMs, file.length(), file.lastModified(), MediaKind.VIDEO)
+        val published = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+        check(size > 0 && resolver.update(uri, published, null, null) == 1)
+        return MediaFile(uri.toString(), name, durationMs, size, System.currentTimeMillis(), MediaKind.VIDEO)
     }
 
     private fun <T> onMain(block: () -> T): T {
