@@ -201,6 +201,49 @@ def compare_routes(log, pairs, case="reference"):
     print(f"{stage}_ONLY_MEDIAN_REDUCTION_PCT={reduction:.2f}; not the whole Quick scan")
 
 
+def compare_wider_playback(log, pairs):
+    rows = bench_rows(log)
+    order = [(pair, arm) for pair in range(1, pairs + 1)
+             for arm in (("continuous", "reuse") if pair % 2 else ("reuse", "continuous"))]
+    if ([(int(row["pair"]), row["arm"]) for row in rows] != order
+            or len({int(row["pid"]) for row in rows}) != len(rows)):
+        raise ValueError("Missing alternating Wider trial or repeated process")
+    full, reuse = ([row for row in rows if row["arm"] == arm] for arm in ("continuous", "reuse"))
+    for row in rows:
+        if (row["rawCounts"] != "1728,1740" or row["selected"] != "1728,1740"
+                or not 0 < int(row["seedMs"]) <= 45_000 or not 0 < int(row["analysisMs"]) < 180_000
+                or not abs(float(row["offsetUs"]) - 500_000.0) <= 2_000.0
+                or row["seedCodec"] != "c2.android.avc.decoder"
+                or row["codec"] != "c2.goldfish.h264.decoder"
+                or any(not re.fullmatch(r"[0-9a-f]{64},[0-9a-f]{64}", row[key])
+                       for key in ("seed", "raw", "scored"))):
+            raise ValueError("Changed codec, timing, offset, or incomplete Wider evidence")
+        validate_playback(row)
+    if any(len({row[key] for row in rows}) != 1 for key in ("seed", "raw", "scored", "offsetUs")):
+        raise ValueError("Wider paths did not consume identical evidence")
+    for direct, cached in zip(full, reuse, strict=True):
+        if direct["packets"] != "1728,1740":
+            raise ValueError("Continuous Wider read did not cover both files")
+        gap_counts = tuple(int(value) for value in cached["packets"].split(","))
+        if len(gap_counts) != 2 or not all(0 < n < reference for n, reference in zip(gap_counts, (1728, 1740))):
+            raise ValueError("Retry did not actually decode fewer packets for both files")
+        print(f"WIDER_PLAYBACK_PAIR={direct['pair']} continuous_ms={direct['analysisMs']} "
+              f"reuse_ms={cached['analysisMs']} full_packets={direct['packets']} gap_packets={cached['packets']}")
+    print(f"WIDER_PLAYBACK_PARITY=PASS pairs={pairs} offset_us={rows[0]['offsetUs']}")
+    if pairs == 1:
+        return
+    medians = {}
+    for arm, group in (("continuous", full), ("reuse", reuse)):
+        times = [int(row["analysisMs"]) for row in group]
+        medians[arm] = median(times)
+        print(f"WIDER_PLAYBACK_TIMING arm={arm} median_ms={medians[arm]} slowest_ms={max(times)}")
+        print_playback(group, f"wider_arm={arm}")
+    # Keep measurements with stalls, but do not call them a smoothness pass.
+    events = sum(int(row[key]) for row in reuse for key in ("scanBuffer", "scanGaps"))
+    print(f"WIDER_PLAYBACK_REUSE_BUFFER_OR_GAP_EVENTS={events}")
+    print(f"WIDER_PLAYBACK_RETRY_REDUCTION_PCT={100 * (1 - medians['reuse'] / medians['continuous']):.2f}")
+
+
 def conflicting_pictures(source):
     # Three long cuts contain contradictory offsets with no shared global shift.
     # Padding handles the beginning/end and never enters the scored regions.
@@ -329,6 +372,7 @@ def main():
     parser.add_argument("--workers", action="store_true", help="Generate three extra related videos for worker testing")
     parser.add_argument("--compare-workers", action="store_true", help="Compare the ten records in a benchmark log")
     parser.add_argument("--compare-routes", type=int, choices=[1, 5], help="Qualify one decoder pair or compare five")
+    parser.add_argument("--compare-wider-playback", type=int, choices=[1, 3], help="Qualify Wider evidence with video playing")
     parser.add_argument("--route-case", choices=["reference", "matched", "conflicting"], default="reference")
     parser.add_argument("--hd", action="store_true", help="Use the 1080p active-playback profile")
     parser.add_argument("--reference-only", action="store_true", help="Only generate the 1080p reference and motion video")
@@ -355,6 +399,9 @@ def main():
         return
     if args.compare_routes:
         compare_routes(args.directory, args.compare_routes, args.route_case)
+        return
+    if args.compare_wider_playback:
+        compare_wider_playback(args.directory, args.compare_wider_playback)
         return
     if (args.reference_only or args.companion_probe) and not args.hd:
         parser.error("Reference/companion route fixtures require --hd")

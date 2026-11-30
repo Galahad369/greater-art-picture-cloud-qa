@@ -28,6 +28,7 @@ case "$mode" in
   decoder-reference) fixture_options=(); worker_load=off; route_cases=(reference) ;;
   decoder-companions) fixture_options=(); worker_load=off; route_cases=(conflicting matched) ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
+  wider-playback) fixture_options=(); worker_load=off ;;
   *) echo "Unsupported probe mode." >&2; exit 2 ;;
 esac
 
@@ -90,18 +91,20 @@ test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
 python3 -B "$kit/make_fixtures.py" "${fixture_options[@]}" "$test_assets"
-if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == wider-reuse ]]; then
+if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == wider-reuse || $mode == wider-playback ]]; then
   hd_options=(--hd)
   if [[ $mode == decoder-reference || $mode == wider-reuse ]]; then hd_options+=(--reference-only); fi
-  if [[ $mode == decoder-companions ]]; then hd_options+=(--companion-probe); fi
+  if [[ $mode == decoder-companions || $mode == wider-playback ]]; then hd_options+=(--companion-probe); fi
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
   sha256sum "$test_assets/hd/"*.mp4
 fi
-if [[ $mode == wider-reuse ]]; then
-  python3 -B "$kit/make_fixtures.py" --wider-fixtures "$test_assets/wider60"
+if [[ $mode == wider-reuse || $mode == wider-playback ]]; then
+  if [[ $mode == wider-reuse ]]; then
+    python3 -B "$kit/make_fixtures.py" --wider-fixtures "$test_assets/wider60"
+    sha256sum "$test_assets/wider60/"*.mp4
+  fi
   python3 -B "$kit/make_fixtures.py" --overlay-wider \
     "$android_project/app/src/main/java/com/local/listentomusic/playback/StackPictureAlign.kt"
-  sha256sum "$test_assets/wider60/"*.mp4
   install -m 0644 "$kit/CloudPictureProbeTest.kt" "$test_source"
 else
   # The extra tests depend on observation hooks installed only in Wider mode.
@@ -242,4 +245,23 @@ if [[ $mode == wider-reuse ]]; then
   done
   "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudWide:I'
   echo "WIDER_NATIVE_PARITY_PASS (synthetic fixtures, not an A55 or release gate)"
+fi
+
+if [[ $mode == wider-playback ]]; then
+  wider_probe='com.local.listentomusic.playback.CloudWiderReuseProbeTest'
+  for pair in 1 2 3; do
+    if (( pair % 2 )); then order=(continuous reuse); else order=(reuse continuous); fi
+    for arm in "${order[@]}"; do
+      "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+      if ! run_test "wider-play-$pair-$arm" 'OK (1 test)' -e class "$wider_probe#widerPlaybackTrial" \
+        -e gaWiderPair "$pair" -e gaWiderArm "$arm"; then
+        "$adb" -s "$serial" logcat -d -s 'GA-CloudWidePlay:I' 'GA-CloudCleanup:I' 'GA-StackPictureDecode:I'
+        exit 6
+      fi
+    done
+    if (( pair == 1 || pair == 3 )); then
+      "$adb" -s "$serial" logcat -d -v raw -s 'GA-CloudWidePlay:I' | tr -d '\r' | tee "$scratch/wider-playback.log"
+      python3 -B "$kit/make_fixtures.py" --compare-wider-playback "$pair" "$scratch/wider-playback.log"
+    fi
+  done
 fi

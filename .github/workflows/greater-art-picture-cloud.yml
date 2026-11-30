@@ -13,6 +13,7 @@ on:
           - decoder-reference
           - decoder-companions
           - wider-reuse
+          - wider-playback
         default: smoke
 
 permissions:

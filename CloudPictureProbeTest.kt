@@ -314,7 +314,7 @@ class CloudPictureProbeTest {
     }
 
     /** A separate native video and moving widget, not the actual Stack UI. */
-    private class PlaybackProbe(private val file: MediaFile) {
+    internal class PlaybackProbe(private val file: MediaFile) {
         private val observer = HandlerThread("ga-frame-observer").apply { start() }
         @Volatile private var drawMarker = true
         private val firstFrame = CompletableDeferred<Unit>()
@@ -420,7 +420,7 @@ class CloudPictureProbeTest {
         }
     }
 
-    private data class Counts(val ms: Long, val position: Long, val rendered: Int, val dropped: Int,
+    internal data class Counts(val ms: Long, val position: Long, val rendered: Int, val dropped: Int,
         val ui: Int, val missed: Int, val missing: Int, val bufs: Int, val gaps: Int) {
         fun reportSince(before: Counts, prefix: String) =
             "${prefix}Ms=${ms - before.ms} ${prefix}Position=${position - before.position} " +
@@ -539,6 +539,69 @@ class CloudWiderReuseProbeTest {
             full.samples.decoderNames, reused.gaps.samples.decoderNames)
         assertEquals(1728, full.samples.frames.size)
         qualify("hd-$order-first", full, reused, seed)
+    }
+
+    @Test fun widerPlaybackTrial(): Unit = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val pair = requireNotNull(args.getString("gaWiderPair")).toInt()
+        val arm = requireNotNull(args.getString("gaWiderArm"))
+        require(pair in 1..3 && (arm == "continuous" || arm == "reuse"))
+        val reference = fixture("hd/reference.mp4", 72_000)
+        val companion = fixture("hd/shift-500ms.mp4", 72_500)
+        val beginSeed = SystemClock.elapsedRealtime()
+        // Both arms start with the same two complete Quick reads. Do not
+        // count preparation as part of a retry or run it while measuring.
+        val (seed, copySeed) = withTimeout(45_000L) {
+            val first = read(reference, StackPictureSearch.QUICK, local = true)
+            first to read(companion, StackPictureSearch.QUICK, first.samples.windows, local = true)
+        }
+        val seedMs = SystemClock.elapsedRealtime() - beginSeed
+        check(seed.samples.decoderNames.single() == "c2.android.avc.decoder")
+        check(copySeed.samples.decoderNames == seed.samples.decoderNames)
+        val seedHash = listOf(seed, copySeed).joinToString(",") { rawFingerprint(it.trace.blocks).second }
+        val playback = CloudPictureProbeTest.PlaybackProbe(fixture("hd/playback.mp4", 72_000))
+        val receipt = try {
+            playback.start()
+            delay(500)
+            val idleStart = playback.snapshot()
+            delay(2_000)
+            val scanStart = playback.snapshot()
+            Log.i("GA-CloudWidePlay", "begin pair=$pair arm=$arm")
+            val started = SystemClock.elapsedRealtime()
+            val primary = scanForPlayback(reference, seed, arm == "reuse")
+            val copy = scanForPlayback(companion, copySeed, arm == "reuse")
+            val offsetUs = offset(primary.frames, copy.frames)
+            val elapsed = SystemClock.elapsedRealtime() - started
+            val after = playback.snapshot()
+            check(primary.codec == copy.codec)
+            val (refCount, refHash) = rawFingerprint(primary.blocks)
+            val (copyCount, copyHash) = rawFingerprint(copy.blocks)
+            "pair=$pair arm=$arm pid=${Process.myPid()} analysisMs=$elapsed seedMs=$seedMs " +
+                "packets=${primary.packets},${copy.packets} rawCounts=$refCount,$copyCount " +
+                "selected=${primary.frames.size},${copy.frames.size} offsetUs=$offsetUs " +
+                "seed=$seedHash seedCodec=${seed.samples.decoderNames.single()} codec=${primary.codec} " +
+                "raw=$refHash,$copyHash scored=${selectedFingerprint(primary.frames)},${selectedFingerprint(copy.frames)} " +
+                scanStart.reportSince(idleStart, "idle") + " " + after.reportSince(scanStart, "scan")
+        } finally {
+            playback.close()
+        }
+        Log.i("GA-CloudWidePlay", receipt)
+    }
+
+    private data class WidePlaybackScan(
+        val frames: List<StackPictureFrame>,
+        val blocks: List<CloudRawPictureAttempt>,
+        val packets: Int,
+        val codec: String,
+    )
+
+    private suspend fun scanForPlayback(file: MediaFile, seed: Read, reuse: Boolean): WidePlaybackScan {
+        if (reuse) {
+            val scan = fillGaps(file, seed)
+            return WidePlaybackScan(scan.frames, scan.blocks, scan.gaps.packets, scan.gaps.samples.decoderNames.single())
+        }
+        val scan = read(file, StackPictureSearch.WIDE)
+        return WidePlaybackScan(scan.samples.frames, scan.trace.blocks, scan.packets, scan.samples.decoderNames.single())
     }
 
     private data class Read(val samples: StackPictureSamples, val trace: CloudRawPictureRead, val ms: Long) {
