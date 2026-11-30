@@ -793,16 +793,16 @@ public final class PictureReviewApplyOracle {
     private static StackAlignmentProgress pending(MediaFile primary, MediaFile original,
             StackAlignmentMethod method, boolean capture) throws Exception {
         var constructors = Arrays.stream(StackAlignmentProgress.class.getConstructors())
-                .filter(c -> !c.isSynthetic() && c.getParameterCount() >= 15).toList();
+                .filter(c -> !c.isSynthetic() && c.getParameterCount() >= 16).toList();
         if (constructors.size() != 1) throw new AssertionError("Unexpected review constructor");
         var constructor = constructors.get(0);
         Object[] values = {false, 1, 1, 1, false, primary.getPath(), List.of(primary.getPath(), COMPANION), method,
                 Map.of(COMPANION, new StackAlignment(0, 1.0, true, 1.0, 0.0, 1, 0.0)),
-                false, false, false, false, List.of(COMPANION), Map.of()};
-        if (constructor.getParameterCount() == 16) {
-            values = Arrays.copyOf(values, 16);
-            values[15] = capture ? List.of(primary, original) : List.of();
-        } else if (constructor.getParameterCount() != 15) {
+                false, false, false, false, List.of(COMPANION), Map.of(), Map.of()};
+        if (constructor.getParameterCount() == 17 && constructor.getParameterTypes()[16] == List.class) {
+            values = Arrays.copyOf(values, 17);
+            values[16] = capture ? List.of(primary, original) : List.of();
+        } else if (constructor.getParameterCount() != 16) {
             throw new AssertionError("Unexpected review constructor arity");
         }
         return (StackAlignmentProgress) constructor.newInstance(values);
