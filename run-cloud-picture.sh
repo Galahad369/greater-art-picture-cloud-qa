@@ -363,10 +363,21 @@ if [[ $direct_android != off ]]; then
       "$adb" -s "$serial" push "$fixture" "$guest/hd/$name.mp4"
       [[ $("$adb" -s "$serial" shell "sha256sum '$guest/hd/$name.mp4'" | cut -d' ' -f1) == $(sha256sum "$fixture" | cut -d' ' -f1) ]]
     done
+    # Provision only this fresh API 36 guest. A declined notification request
+    # must not take focus from the real Stack screen during the timing check.
+    "$adb" -s "$serial" shell input keyevent KEYCODE_WAKEUP
+    "$adb" -s "$serial" shell wm dismiss-keyguard
+    "$adb" -s "$serial" shell pm revoke com.local.listentomusic android.permission.POST_NOTIFICATIONS
+    "$adb" -s "$serial" shell pm set-permission-flags com.local.listentomusic android.permission.POST_NOTIFICATIONS user-set
+    "$adb" -s "$serial" shell pm set-permission-flags com.local.listentomusic android.permission.POST_NOTIFICATIONS user-fixed
+    "$adb" -s "$serial" shell dumpsys package com.local.listentomusic | awk '
+      /android.permission.POST_NOTIFICATIONS: granted=false/ && /USER_SET/ && /USER_FIXED/ { denied=1 }
+      END { exit !denied }'
     "$adb" -s "$serial" shell am force-stop com.local.listentomusic
     flow='com.local.listentomusic.playback.CloudDirectAvcStackTest#quickReviewAndApplyInMainActivity'
     if ! run_test direct-avc-stack-ui 'OK (1 test)' -e class "$flow"; then
       "$adb" -s "$serial" logcat -d -s 'GA-DirectAvcStack:I' 'GA-StackPictureDecode:I' 'GreaterArtSurface:D' 'AndroidRuntime:E' | tail -n 120
+      "$adb" -s "$serial" shell dumpsys window | awk '/mCurrentFocus=|mFocusedApp=|mShowingLockscreen=/' | tail -n 6
       exit 6
     fi
     "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' | tee "$scratch/direct-stack.log"

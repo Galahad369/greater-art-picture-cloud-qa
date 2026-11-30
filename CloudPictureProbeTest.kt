@@ -2430,11 +2430,11 @@ import android.provider.MediaStore
 import android.util.Log
 import android.view.FrameMetrics
 import android.view.Window
-import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -2498,10 +2498,28 @@ class CloudDirectAvcStackTest {
             val applied = listOf(null, 500_000.0, 250_000.0, 125_000.0, 1_000_000.0, 1_500_000.0)
             fun offsets() = StackPlayback.state.value.slots.map { it.alignmentOffsetUs }
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                dismissOptionalNotificationPrompt()
-                compose.onNodeWithContentDescription("Stack").assertIsDisplayed().performClick()
                 lateinit var window: Window
                 scenario.onActivity { window = it.window }
+                check(context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                    android.content.pm.PackageManager.PERMISSION_DENIED)
+                val power = context.getSystemService(android.os.PowerManager::class.java)
+                val lock = context.getSystemService(android.app.KeyguardManager::class.java)
+                try {
+                    compose.waitUntil(timeoutMillis = 12_000) {
+                        power?.isInteractive == true && lock?.isKeyguardLocked == false &&
+                            onMain { window.decorView.hasWindowFocus() } &&
+                            compose.onAllNodesWithContentDescription("Stack")
+                                .fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
+                    }
+                } catch (failure: Exception) {
+                    val rootPackage = instrumentation.uiAutomation.rootInActiveWindow?.packageName
+                    Log.i(tag, "STACK_AVC_FOREGROUND interactive=${power?.isInteractive} " +
+                        "locked=${lock?.isKeyguardLocked} state=${scenario.state} " +
+                        "focus=${onMain { window.decorView.hasWindowFocus() }} root=$rootPackage")
+                    throw failure
+                }
+                Log.i(tag, "STACK_AVC_FOREGROUND confirmed=true notification=denied")
+                compose.onNodeWithContentDescription("Stack").assertIsDisplayed().performClick()
                 await("MainActivity connected to the real PlaybackService") {
                     CloudDirectStackProbe.primary != null && StackPlayback.startCommand != null
                 }
@@ -2681,17 +2699,6 @@ class CloudDirectAvcStackTest {
                 format.getLong(MediaFormat.KEY_DURATION) == durationMs * 1_000)
         } finally { extractor.release() }
         return MediaFile(uri.toString(), name, durationMs, size, System.currentTimeMillis(), MediaKind.VIDEO)
-    }
-
-    private fun dismissOptionalNotificationPrompt() {
-        val limit = SystemClock.elapsedRealtime() + 3_000L
-        while (SystemClock.elapsedRealtime() < limit) {
-            val root = instrumentation.uiAutomation.rootInActiveWindow
-            if (root?.packageName?.toString() in setOf("com.android.permissioncontroller", "com.google.android.permissioncontroller") &&
-                root?.findAccessibilityNodeInfosByViewId("com.android.permissioncontroller:id/permission_deny_button")
-                    ?.firstOrNull()?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return
-            Thread.sleep(50)
-        }
     }
 
     private fun List<Double?>.us() = joinToString(",") { it?.toLong().toString() }
