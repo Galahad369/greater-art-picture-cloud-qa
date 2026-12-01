@@ -241,6 +241,8 @@ if [[ $direct_android != off ]]; then
     if [[ $mode == direct-avc-stack-scroll ]]; then
       overlay+=('greater-art/app/src/main/java/com/local/listentomusic/ui/GreaterArtApp.kt'
                 'greater-art/app/src/main/java/com/local/listentomusic/ui/components/AppBackground.kt')
+    elif [[ $mode == direct-avc-stack-review ]]; then
+      overlay+=('greater-art/app/src/main/java/com/local/listentomusic/ui/StackAlignmentReview.kt')
     fi
     [[ $(git -C "$source_root" diff --name-only) == $(printf '%s\n' "${overlay[@]}" | LC_ALL=C sort) ]]
     git -C "$source_root" diff --check
