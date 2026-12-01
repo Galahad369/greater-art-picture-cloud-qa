@@ -431,9 +431,10 @@ if [[ $direct_android != off ]]; then
 duration_ms: 190000
 write_into_file: true
 file_write_period_ms: 200000
-max_file_size_bytes: 41943040
-buffers { size_kb: 32768 fill_policy: DISCARD }
-buffers { size_kb: 4096 fill_policy: DISCARD }
+flush_period_ms: 200000
+max_file_size_bytes: 125829120
+buffers { size_kb: 98304 fill_policy: RING_BUFFER }
+buffers { size_kb: 8192 fill_policy: RING_BUFFER }
 data_sources {
   config {
     name: "linux.ftrace"
@@ -464,7 +465,7 @@ PERFETTO_CONFIG
       timeout 30s "$adb" -s "$serial" shell -T perfetto --attach="$trace_key" --stop
       "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' | tee "$scratch/direct-stack.log"
       "$adb" -s "$serial" pull "$trace_guest" "$scratch/stack.pftrace"
-      [[ -s "$scratch/stack.pftrace" && $(stat -c %s "$scratch/stack.pftrace") -le 41943040 ]]
+      [[ -s "$scratch/stack.pftrace" && $(stat -c %s "$scratch/stack.pftrace") -le 125829120 ]]
       # Read only the official, digest-checked processor on the disposable host.
       perfetto_url=https://github.com/google/perfetto/releases/download/v59.1/linux-amd64.zip
       perfetto_sha=7deb8c2572c6ae7ec80cd719d388041079827b0c44a1659694d5d88faa4f501e

@@ -2091,7 +2091,11 @@ SELECT 'work', phase, role, 1, dur,
   FROM state_parts GROUP BY phase, id, dur, role
 UNION ALL
 SELECT 'loss', '', name, value, 0, 0, 0, 0
-  FROM stats WHERE severity = 'data_loss' AND value > 0
+  FROM stats s WHERE value > 0 AND (
+    severity = 'data_loss'
+    OR name IN ('traced_buf_chunks_overwritten', 'traced_buf_chunks_discarded')
+    OR (name = 'ftrace_cpu_overrun_end' AND value > COALESCE(
+       (SELECT value FROM stats b WHERE b.name = 'ftrace_cpu_overrun_begin' AND b.idx = s.idx), 0)))
 """
 
 
