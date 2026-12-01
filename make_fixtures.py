@@ -2045,7 +2045,7 @@ def verify_stack_controls(log):
     stack_controls_receipts(log.read_text(encoding="utf-8").splitlines())
 
 
-def stack_controls_receipts(lines):
+def stack_controls_receipts(lines, seek_target=33_000):
     def receipt(label):
         record, = [dict(token.split("=", 1) for token in line.split()[1:])
                    for line in lines if line.startswith("STACK_CONTROLS_" + label + " ")]
@@ -2070,12 +2070,15 @@ def stack_controls_receipts(lines):
             }.items())):
         raise ValueError("Cancel lacked active decode evidence, leaked work, or changed an existing offset")
     if (any(seek.get(key) != value for key, value in {
-        "blockedDuringScan": "true", "targetMs": "33000", "revisionDelta": "1",
+        "blockedDuringScan": "true", "targetMs": str(seek_target), "revisionDelta": "1",
         "voices": "6", "source": "1920x1080",
-    }.items()) or not 32_500 <= int(seek["positionMs"]) <= 35_500 or
-            abs(int(seek["fromMs"]) - int(seek["targetMs"])) < 5_000 or
+    }.items()) or not seek_target - 500 <= int(seek["positionMs"]) <= seek_target + 2_500 or
+            abs(int(seek["fromMs"]) - seek_target) < 5_000 or
             not 0 < int(seek["resumeMs"]) <= 10_000):
         raise ValueError("No measured Stack seek and playback recovery after Cancel")
+    if seek_target == 1_000 and (int(seek["fromMs"]) - int(seek["positionMs"]) < 5_000 or
+                                 int(seek["remainingMs"]) < 68_000):
+        raise ValueError("Stack surface trial lacks a clear backwards seek and playback headroom")
     scroll_steady = (scroll["generationDelta"] == "0" and scroll["pause"] == "0" and
                      steady_surface_playback(scroll, "scroll"))
     cancel_steady = cancel["pause"] == "0" and steady_surface_playback(cancel, "cancelled")
@@ -2101,16 +2104,21 @@ def compare_stack_scroll(log):
     pids = set()
     for arm, block in zip(("detach", "hold"), blocks[1:], strict=True):
         marker, *lines = block.splitlines()
-        pid, scroll, steady, cancel_steady = stack_controls_receipts(lines)
+        pid, scroll, steady, cancel_steady = stack_controls_receipts(lines, seek_target=1_000)
         if marker != f"arm={arm} pid={pid}" or pid in pids:
             raise ValueError("Both surface cases must run in distinct app processes")
         pids.add(pid)
         load, = records(lines, "STACK_SCROLL_LOAD")
         idle, = records(lines, "STACK_SCROLL_IDLE")
+        headroom, = records(lines, "STACK_SCROLL_HEADROOM")
         if (load["holding"] != ("true" if arm == "hold" else "false") or load["scrollBudget"] != "true" or
-                load["swipeMs"] != "350" or not 0 < int(load["decodedAtSwipe"]) < 5_004 or
+                load["swipeMs"] != "350" or load["decodedAtSwipe"] != "594" or
+                not 0 < int(load["nativeWhileScrolling"]) <= 4_410 or
+                not 594 < int(load["firstNativeWhileScrolling"]) <= 5_004 or
                 int(load["viewportHeight"]) <= 0):
-            raise ValueError("No qualified swipe with an active scroll budget and live analysis")
+            raise ValueError("Swipe did not start at the same decoder boundary with proved live analysis")
+        if headroom["windowMs"] != "2000" or int(headroom["remainingMs"]) < 3_000:
+            raise ValueError("Post-Apply playback window not qualified before loop point")
         measurements = records(lines, "STACK_JANK_WINDOW")
         windows = {row["phase"]: row for row in measurements}
         if len(windows) != len(measurements) or not windows.keys() <= {"beforeScroll", "swipeSettle"}:
@@ -2136,7 +2144,7 @@ def compare_stack_scroll(log):
         di and hi and dl["viewportHeight"] == hl["viewportHeight"] and
         abs(float(ds["from"]) - float(hs["from"])) <= 1 and
         abs(travel(ds) - travel(hs)) <= max(24, travel(ds) * .15) and
-        abs(int(dl["decodedAtSwipe"]) - int(hl["decodedAtSwipe"])) <= 882
+        abs(int(dl["firstNativeWhileScrolling"]) - int(hl["firstNativeWhileScrolling"])) <= 882
     )
     if not same_work:
         video = "unmatched"

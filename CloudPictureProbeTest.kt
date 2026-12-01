@@ -2479,6 +2479,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -2495,6 +2496,13 @@ class CloudDirectAvcStackTest {
     private val context = instrumentation.targetContext
     private val owned = mutableListOf<Uri>()
     private val tag = "GA-DirectAvcStack"
+
+    private class SwipeDecodeGate {
+        val ready = AtomicBoolean()
+        val release = CompletableDeferred<Unit>()
+        val firstDuringScroll = AtomicInteger()
+        val duringScroll = AtomicInteger()
+    }
 
     @Test fun quickReviewAndApplyInMainActivity() {
         check(InstrumentationRegistry.getArguments().getString("gaCloudPicture") == "generated-only" &&
@@ -2617,7 +2625,14 @@ class CloudDirectAvcStackTest {
                 var liveReads = 0
                 val nativeTake = AtomicInteger()
                 val decoded = AtomicInteger()
-                if (controls) reader.onStackOutput = { decoded.incrementAndGet() }
+                val swipeGate = if (surfaceArm != null) SwipeDecodeGate() else null
+                if (controls) reader.onStackOutput = {
+                    val output = decoded.incrementAndGet()
+                    if (swipeGate != null && swipeGate.release.isCompleted && ListScrollBudget.scrolling.value) {
+                        swipeGate.firstDuringScroll.compareAndSet(0, output)
+                        swipeGate.duringScroll.incrementAndGet()
+                    }
+                }
                 CloudDirectStackProbe.read = { file, reference ->
                     val index = files.indexOfFirst { it.path == file.path && it.sourcePath == file.sourcePath }
                     check(index == reads.size && index in files.indices && file.clipStartMs == 0L && file.clipEndMs == null) {
@@ -2635,6 +2650,11 @@ class CloudDirectAvcStackTest {
                         check(System.nanoTime() < deadline.get())
                         saved.copy(nativeNs = System.nanoTime() - start)
                     } else {
+                        if (index == 1 && swipeGate != null && !swipeGate.release.isCompleted) {
+                            check(decoded.get() == 594 && nativeTake.get() == 0)
+                            swipeGate.ready.set(true)
+                            swipeGate.release.await()
+                        }
                         liveReads++
                         if (controls) nativeTake.set(liveReads)
                         try {
@@ -2659,7 +2679,7 @@ class CloudDirectAvcStackTest {
                 try {
                     if (controls) {
                         checkLiveControls(player, stats, deadline, nativeTake, decoded, ::playingAll, ::offsets,
-                            measureScroll = surfaceArm != null)
+                            swipeGate)
                         reads.clear()
                         hashes.clear()
                         suppliedAt.clear()
@@ -2728,6 +2748,11 @@ class CloudDirectAvcStackTest {
                     if (shouldApply) compose.onNodeWithText("Timing applied: 4/5", substring = true).assertIsDisplayed()
                     compose.onNodeWithText("Align by picture").assertIsDisplayed()
                     val postStart = stats.snapshot()
+                    if (surfaceArm != null) {
+                        val remainingMs = onMain { player.duration } - postStart.counts.position
+                        Log.i(tag, "STACK_SCROLL_HEADROOM remainingMs=$remainingMs windowMs=$settleMs")
+                        check(remainingMs >= settleMs + 1_000L) { "Post-Apply window would cross the fixture's loop point" }
+                    }
                     Thread.sleep(settleMs)
                     val postEnd = stats.snapshot()
                     check(playingAll() && offsets() == expectedOffsets)
@@ -2793,8 +2818,9 @@ class CloudDirectAvcStackTest {
         decoded: AtomicInteger,
         playingAll: () -> Boolean,
         offsets: () -> List<Double?>,
-        measureScroll: Boolean,
+        swipeGate: SwipeDecodeGate?,
     ) {
+        val measureScroll = swipeGate != null
         val controller = StackAlignmentController.state
         val original = offsets()
         val slider = compose.onNodeWithTag("GA_STACK_QA_TIMELINE").assertIsEnabled()
@@ -2816,8 +2842,14 @@ class CloudDirectAvcStackTest {
         }
         deadline.set(System.nanoTime() + 45_000_000_000L)
         align.performClick()
-        await("Direct reader has emitted real video frames during the scan", 8_000) {
-            controller.value.running && nativeTake.get() > 0 && decoded.get() > 0
+        if (swipeGate != null) {
+            compose.waitUntil(timeoutMillis = 15_000) {
+                controller.value.running && swipeGate.ready.get() && decoded.get() == 594
+            }
+        } else {
+            await("Direct reader has emitted real video frames during the scan", 8_000) {
+                controller.value.running && nativeTake.get() > 0 && decoded.get() > 0
+            }
         }
         slider.assertIsNotEnabled().performTouchInput {
             click(Offset(width * .55f, height / 2f))
@@ -2830,11 +2862,15 @@ class CloudDirectAvcStackTest {
         val scrollWatch = if (measureScroll) CoroutineScope(Dispatchers.Main.immediate).launch {
             ListScrollBudget.scrolling.collect { if (it) scrollBudgetObserved.set(true) }
         } else null
-        val decodedAtSwipe = decoded.get()
+        var decodedAtSwipe = 0
         var heightPx = 0
         try {
             list.performTouchInput {
                 heightPx = height
+                decodedAtSwipe = decoded.get()
+                if (swipeGate != null) {
+                    check(decodedAtSwipe == 594 && swipeGate.ready.get() && swipeGate.release.complete(Unit))
+                }
                 swipeUp(durationMillis = 350)
             }
             compose.waitUntil(timeoutMillis = 7_000) { !ListScrollBudget.scrolling.value && playingAll() }
@@ -2849,9 +2885,10 @@ class CloudDirectAvcStackTest {
             "generationDelta=$generations pause=${scrollEnd.pauses - scrollStart.pauses} " +
             scrollEnd.counts.reportSince(scrollStart.counts, "scroll"))
         check(finalScroll > initialScroll && controller.value.running && offsets() == original)
-        if (measureScroll) {
+        if (swipeGate != null) {
             Log.i(tag, "STACK_SCROLL_LOAD decodedAtSwipe=$decodedAtSwipe viewportHeight=$heightPx " +
-                "swipeMs=350 scrollBudget=${scrollBudgetObserved.get()} " +
+                "swipeMs=350 scrollBudget=${scrollBudgetObserved.get()} nativeWhileScrolling=${swipeGate.duringScroll.get()} " +
+                "firstNativeWhileScrolling=${swipeGate.firstDuringScroll.get()} " +
                 "holding=${CloudDirectStackProbe.holdStackScrollVideo}")
         }
 
@@ -2901,20 +2938,30 @@ class CloudDirectAvcStackTest {
             "nativeProcesses=0 noProposal=true noApply=true pause=${settled.pauses - scrollEnd.pauses} " +
             settled.counts.reportSince(afterCancel.counts, "cancelled"))
 
-        val target = 33_000f
+        val targetMs = if (measureScroll) 1_000L else 33_000L
+        if (measureScroll) {
+            await("Enough real playhead movement to test a clear backwards seek", 12_000) {
+                playingAll() && onMain { player.currentPosition >= 9_000L }
+            }
+        }
         val oldPosition = onMain { player.currentPosition }
         val seekAt = SystemClock.elapsedRealtime()
-        slider.assertIsEnabled().performSemanticsAction(SemanticsActions.SetProgress) { seek -> check(seek(target)) }
+        slider.assertIsEnabled().performSemanticsAction(SemanticsActions.SetProgress) { seek ->
+            check(seek(targetMs.toFloat()))
+        }
         await("All six tracks and primary video resumed at the new seek position", 10_000) {
             playingAll() && stats.lastVideoMs.get() > seekAt &&
-                onMain { player.currentPosition in 32_500..35_500 && StackPlayback.transportRevision == revision + 1 }
+                onMain { player.currentPosition in (targetMs - 500)..(targetMs + 2_500) &&
+                    StackPlayback.transportRevision == revision + 1 }
         }
-        val (seekPosition, seekRevision) = onMain { player.currentPosition to StackPlayback.transportRevision }
+        val (seekPosition, seekRevision, duration) = onMain {
+            Triple(player.currentPosition, StackPlayback.transportRevision, player.duration)
+        }
         stats.snapshot() // Confirm the original video size and presentation owner after the seek.
         check(offsets() == original && controller.value == StackAlignmentProgress())
-        Log.i(tag, "STACK_CONTROLS_SEEK blockedDuringScan=true fromMs=$oldPosition targetMs=${target.toLong()} " +
+        Log.i(tag, "STACK_CONTROLS_SEEK blockedDuringScan=true fromMs=$oldPosition targetMs=$targetMs " +
             "positionMs=$seekPosition resumeMs=${SystemClock.elapsedRealtime() - seekAt} " +
-            "revisionDelta=${seekRevision - revision} voices=6 source=1920x1080")
+            "revisionDelta=${seekRevision - revision} remainingMs=${duration - seekPosition} voices=6 source=1920x1080")
     }
 
     private fun saveReplay(file: File, reads: List<CloudDirectAvcAndroidTest.Read>) {
