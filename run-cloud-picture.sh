@@ -44,6 +44,7 @@ case "$mode" in
   direct-avc-stack-controls) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-scroll) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-review) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  direct-avc-stack-trace) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -420,6 +421,58 @@ if [[ $direct_android != off ]]; then
           tee -a "$scratch/direct-review.log"
       done
       python3 -B "$kit/make_fixtures.py" --verify-stack-stale-review "$scratch/direct-review.log"
+      exit 0
+    elif [[ $mode == direct-avc-stack-trace ]]; then
+      # Trace the guest scheduler and frame timeline, not the host scheduler;
+      # preserve the same app, complete scan, display configuration and video.
+      trace_key=ga-stack-quick-local
+      trace_guest=/data/misc/perfetto-traces/ga-stack-quick.pftrace
+      "$adb" -s "$serial" shell -T perfetto --txt -c - -o "$trace_guest" --detach="$trace_key" <<'PERFETTO_CONFIG'
+duration_ms: 190000
+buffers { size_kb: 32768 fill_policy: DISCARD }
+buffers { size_kb: 4096 fill_policy: DISCARD }
+data_sources {
+  config {
+    name: "linux.ftrace"
+    ftrace_config {
+      ftrace_events: "sched/sched_switch"
+      ftrace_events: "sched/sched_waking"
+      ftrace_events: "sched/sched_process_exit"
+      ftrace_events: "sched/sched_process_free"
+      ftrace_events: "task/task_newtask"
+      ftrace_events: "task/task_rename"
+      atrace_categories: "gfx"
+      atrace_categories: "view"
+      atrace_apps: "com.local.listentomusic"
+    }
+  }
+}
+data_sources {
+  config {
+    name: "linux.process_stats"
+    target_buffer: 1
+    process_stats_config { scan_all_processes_on_start: true }
+  }
+}
+data_sources { config { name: "android.surfaceflinger.frametimeline" target_buffer: 1 } }
+PERFETTO_CONFIG
+      "$adb" -s "$serial" shell -T perfetto --is_detached="$trace_key"
+      run_stack stack-frame-trace -e gaStackJankArm apply -e gaStackTrace true
+      timeout 30s "$adb" -s "$serial" shell -T perfetto --attach="$trace_key" --stop
+      "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' | tee "$scratch/direct-stack.log"
+      "$adb" -s "$serial" pull "$trace_guest" "$scratch/stack.pftrace"
+      [[ -s "$scratch/stack.pftrace" && $(stat -c %s "$scratch/stack.pftrace") -le 41943040 ]]
+      # Read only the official, digest-checked processor on the disposable host.
+      perfetto_url=https://github.com/google/perfetto/releases/download/v59.1/linux-amd64.zip
+      perfetto_sha=7deb8c2572c6ae7ec80cd719d388041079827b0c44a1659694d5d88faa4f501e
+      curl --proto '=https' --proto-redir '=https' --max-time 60 -fLsS "$perfetto_url" -o "$scratch/perfetto.zip"
+      printf '%s  %s\n' "$perfetto_sha" "$scratch/perfetto.zip" | sha256sum -c -
+      perfetto_member=$(unzip -Z1 "$scratch/perfetto.zip" | awk '/(^|\/)trace_processor_shell$/')
+      [[ -n $perfetto_member && $perfetto_member != *$'\n'* ]]
+      unzip -p "$scratch/perfetto.zip" "$perfetto_member" >"$scratch/ga-trace-processor"
+      chmod 700 "$scratch/ga-trace-processor"
+      python3 -B "$kit/make_fixtures.py" --verify-stack-trace "$scratch/ga-trace-processor" "$scratch/stack.pftrace" \
+        "$scratch/direct-stack.log"
       exit 0
     else
       run_stack direct-avc-stack-ui

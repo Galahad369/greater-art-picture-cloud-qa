@@ -1,5 +1,6 @@
 """Make only generated H.264 pictures; this tool never reads local media."""
 import argparse
+import csv
 import json
 import os
 from pathlib import Path
@@ -2040,6 +2041,113 @@ def stack_jank_windows(lines, arm):
     return windows, settled["pause"] == "0" and steady_surface_playback(settled, "settled")
 
 
+def stack_trace_query(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        raise ValueError("Trace must name the observed Stack process")
+    return f"""
+WITH windows AS (
+  SELECT lower(substr(name, 10)) AS phase, ts, dur
+  FROM slice
+  WHERE name IN ('GA_STACK_IDLE', 'GA_STACK_SCAN', 'GA_STACK_SETTLED') AND dur > 0
+), activity_frames AS (
+  SELECT w.phase, a.surface_frame_token AS token,
+    MAX(COALESCE(a.jank_type LIKE '%App Deadline Missed%', 0)) AS app,
+    MAX(COALESCE(a.jank_type LIKE '%SurfaceFlinger%Deadline Missed%', 0)) AS compositor,
+    MAX(COALESCE(a.jank_type LIKE '%Buffer Stuffing%', 0)) AS queue,
+    MAX(COALESCE(a.present_type LIKE '%Late Present%', 0)) AS late
+  FROM windows w
+  JOIN actual_frame_timeline_slice a ON a.ts >= w.ts AND a.ts + a.dur <= w.ts + w.dur
+  JOIN process p USING (upid)
+  WHERE p.pid = {pid} AND a.dur > 0 AND a.surface_frame_token > 0
+    AND a.layer_name GLOB '*MainActivity*' AND a.layer_name NOT GLOB '*SurfaceView*'
+  GROUP BY w.phase, a.surface_frame_token
+), frame_work AS (
+  SELECT w.phase, s.id, s.ts, s.dur, tt.utid,
+    CASE WHEN t.tid = p.pid THEN 'UI' ELSE 'RenderThread' END AS role
+  FROM windows w
+  JOIN slice s ON s.ts >= w.ts AND s.ts + s.dur <= w.ts + w.dur
+  JOIN thread_track tt ON s.track_id = tt.id
+  JOIN thread t USING (utid)
+  JOIN process p USING (upid)
+  WHERE p.pid = {pid} AND s.dur > 0
+    AND ((t.tid = p.pid AND s.name GLOB 'Choreographer#doFrame*')
+      OR (t.name = 'RenderThread' AND s.name GLOB 'DrawFrame*'))
+), state_parts AS (
+  SELECT f.phase, f.id, f.dur, f.role, t.state,
+    MIN(f.ts + f.dur, t.ts + t.dur) - MAX(f.ts, t.ts) AS overlap
+  FROM frame_work f
+  LEFT JOIN thread_state t ON t.utid = f.utid AND t.dur > 0
+    AND t.ts < f.ts + f.dur AND t.ts + t.dur > f.ts
+)
+SELECT 'window' AS kind, phase, '' AS label, 1 AS samples, dur AS v1, ts AS v2, 0 AS v3, 0 AS v4 FROM windows
+UNION ALL
+SELECT 'timeline', phase, '', COUNT(*), SUM(app), SUM(compositor), SUM(queue), SUM(late)
+  FROM activity_frames GROUP BY phase
+UNION ALL
+SELECT 'work', phase, role, 1, dur,
+  SUM(CASE WHEN state = 'Running' THEN overlap ELSE 0 END),
+  SUM(CASE WHEN state IN ('R', 'R+') THEN overlap ELSE 0 END),
+  COALESCE(SUM(overlap), 0)
+  FROM state_parts GROUP BY phase, id, dur, role
+UNION ALL
+SELECT 'loss', '', name, value, 0, 0, 0, 0
+  FROM stats WHERE severity = 'data_loss' AND value > 0
+"""
+
+
+def report_stack_trace(records, frame_windows):
+    phases = ("idle", "scan", "settled")
+    observed = {row["phase"]: int(row["durationMs"]) for row in frame_windows if row["phase"] in phases}
+    for row in records:
+        if row["kind"] == "loss":
+            print(f"STACK_TRACE_LOSS source={row['label']} value={int(row['samples'])}")
+    if any(row["kind"] == "loss" for row in records):
+        raise ValueError("Trace lost data; keep only the independent playback evidence")
+    for phase in phases:
+        bounds, = [row for row in records if row["phase"] == phase and row["kind"] == "window"]
+        duration_ms = int(bounds["v1"]) / 1_000_000
+        if not (0 < duration_ms <= 46_000 and abs(duration_ms - observed[phase]) <= 1_000):
+            raise ValueError(f"Trace did not cover the instrumented {phase} window")
+        timeline = [row for row in records if row["phase"] == phase and row["kind"] == "timeline"]
+        if timeline:
+            row, = timeline
+            n, app, compositor, queue, late = (int(row[k]) for k in ("samples", "v1", "v2", "v3", "v4"))
+            if n <= 0 or any(not 0 <= v <= n for v in (app, compositor, queue, late)):
+                raise ValueError("Invalid FrameTimeline evidence")
+            print(f"STACK_TRACE_TIMELINE phase={phase} frames={n} appMiss={app} compositorMiss={compositor} "
+                  f"bufferStuffing={queue} latePresent={late}")
+        else:
+            print(f"STACK_TRACE_TIMELINE phase={phase} available=false")
+        for role in ("UI", "RenderThread"):
+            parts = [tuple(int(row[f"v{i}"]) for i in range(1, 5)) for row in records
+                     if row["phase"] == phase and row["kind"] == "work" and row["label"] == role]
+            if (len(parts) < 12 or any(not 0 <= run + ready <= covered <= total
+                                       for total, run, ready, covered in parts)):
+                raise ValueError(f"Missing comparable {role} slice data during {phase}")
+            total_ns, run_ns, ready_ns, known_ns = (sum(values) for values in zip(*parts, strict=True))
+            if known_ns < total_ns * .95:
+                raise ValueError(f"Scheduler coverage below 95% for {role} during {phase}")
+            sorted_wall = sorted(part[0] for part in parts)
+            print(f"STACK_TRACE_WORK phase={phase} thread={role} windowsMs={duration_ms:.1f} frames={len(parts)} "
+                  f"wallP50Ms={median(sorted_wall) / 1e6:.2f} "
+                  f"wallP95Ms={sorted_wall[(len(parts) - 1) * 95 // 100] / 1e6:.2f} "
+                  f"runMeanMs={run_ns / len(parts) / 1e6:.2f} readyMeanMs={ready_ns / len(parts) / 1e6:.2f} "
+                  f"otherMeanMs={(known_ns - run_ns - ready_ns) / len(parts) / 1e6:.2f} "
+                  f"coveragePct={100 * known_ns / total_ns:.2f}")
+    print("STACK_TRACE_SCREEN sameProcess=true scheduledSlices=true causalClaim=false")
+
+
+def verify_stack_trace(log, processor, trace):
+    lines = log.read_text(encoding="utf-8").splitlines()
+    pid, _, _ = stack_ui_receipts(lines)
+    windows, _ = stack_jank_windows(lines, "trace")
+    output = subprocess.check_output(
+        [str(processor), "query", "--format", "csv", str(trace), stack_trace_query(int(pid))],
+        encoding="utf-8", timeout=60,
+    )
+    report_stack_trace(list(csv.DictReader(output.splitlines())), windows)
+
+
 def compare_stack_jank(log):
     blocks = log.read_text(encoding="utf-8").split("STACK_JANK_ARM ")
     if len(blocks) != 3:
@@ -2326,6 +2434,8 @@ def main():
     parser.add_argument("--verify-stack-controls", action="store_true", help="Verify actual scroll, Cancel, seek and fresh-scanning behavior")
     parser.add_argument("--compare-stack-scroll", action="store_true", help="Compare scroll with and without retaining Stack's owned surface")
     parser.add_argument("--verify-stack-stale-review", action="store_true", help="Check that a real old Review cannot apply after the source or primary changes")
+    parser.add_argument("--verify-stack-trace", type=Path, nargs=2, metavar=("PROCESSOR", "TRACE"),
+                        help="Report Android scheduler and FrameTimeline summaries for the live Stack scan")
     parser.add_argument("--direct-avc-low-cpu", action="store_true", help="Require all six P37 evidence hashes")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
@@ -2383,6 +2493,9 @@ def main():
         return
     if args.verify_stack_stale_review:
         verify_stack_stale_review(args.directory)
+        return
+    if args.verify_stack_trace:
+        verify_stack_trace(args.directory, *args.verify_stack_trace)
         return
     if args.verify_direct_avc_android:
         verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair",

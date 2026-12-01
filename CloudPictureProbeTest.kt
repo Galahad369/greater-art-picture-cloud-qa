@@ -2427,6 +2427,7 @@ import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
+import android.os.Trace
 import android.provider.MediaStore
 import android.util.Log
 import android.view.FrameMetrics
@@ -2513,6 +2514,7 @@ class CloudDirectAvcStackTest {
         val scanArm = args.getString("gaStackScanArm")
         val surfaceArm = args.getString("gaStackSurfaceArm")
         val staleArm = args.getString("gaStackStaleReview")
+        val traceStack = args.getString("gaStackTrace") == "true"
         val controls = args.getString("gaStackControls") == "true" || surfaceArm != null
         check(arm == null || arm in setOf("close", "apply"))
         check(scanArm == null || (arm == null && scanArm in setOf("decode", "replay")))
@@ -2520,6 +2522,7 @@ class CloudDirectAvcStackTest {
         check(!controls || (arm == null && scanArm == null))
         check(staleArm == null || (arm == null && scanArm == null && !controls &&
             staleArm in setOf("paths-only-source", "guarded-source", "guarded-primary")))
+        check(!traceStack || (arm == "apply" && Trace.isEnabled()))
         val measureJank = arm != null || scanArm != null
         val settleMs = if (measureJank) 5_000L else 2_000L
         if (arm != null) Log.i(tag, "STACK_JANK_ARM arm=$arm pid=${Process.myPid()}")
@@ -2697,13 +2700,17 @@ class CloudDirectAvcStackTest {
                     val align = compose.onNodeWithText("Align by picture").assertIsDisplayed()
                     Thread.sleep(500)
                     val idleStart = stats.snapshot()
+                    if (traceStack) Trace.beginAsyncSection("GA_STACK_IDLE", 1)
                     Thread.sleep(settleMs)
+                    if (traceStack) Trace.endAsyncSection("GA_STACK_IDLE", 1)
                     val scanStart = stats.snapshot()
                     val tap = SystemClock.elapsedRealtime()
                     deadline.set(System.nanoTime() + 45_000_000_000L)
+                    if (traceStack) Trace.beginAsyncSection("GA_STACK_SCAN", 2)
                     align.performClick()
                     await("Picture analysis started", 5_000) { StackAlignmentController.state.value.running }
                     await("Six-clip Quick result", 47_000) { !StackAlignmentController.state.value.running }
+                    if (traceStack) Trace.endAsyncSection("GA_STACK_SCAN", 2)
                     val scanMs = SystemClock.elapsedRealtime() - tap
                     val scanEnd = stats.snapshot()
                     val review = StackAlignmentController.state.value
@@ -2792,7 +2799,9 @@ class CloudDirectAvcStackTest {
                         "lumaNs=${reads.sumOf { it.lumaNs }} " +
                         "proposedUs=${proposed.us()} appliedUs=${offsets().us()} evidence=${hashes.joinToString(",")}")
                     if (measureJank) {
+                        if (traceStack) Trace.beginAsyncSection("GA_STACK_SETTLED", 3)
                         Thread.sleep(settleMs)
+                        if (traceStack) Trace.endAsyncSection("GA_STACK_SETTLED", 3)
                         val settledEnd = stats.snapshot()
                         check(playingAll() && offsets() == expectedOffsets)
                         Thread.sleep(350) // Allow callbacks for frames started before the last boundary to arrive.
