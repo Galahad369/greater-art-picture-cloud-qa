@@ -2441,7 +2441,6 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -2449,7 +2448,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
@@ -2726,14 +2726,16 @@ class CloudDirectAvcStackTest {
                     val reviewMs = SystemClock.elapsedRealtime() - tap
                     compose.onNodeWithText("Review offsets").performClick()
                     compose.onNodeWithTag("STACK_ALIGNMENT_STATUS").assertTextContains("Suggested offsets: 4/5")
-                    val reviewList = compose.onNodeWithTag("STACK_ALIGNMENT_REVIEW_LIST")
+                    val reviewList = compose.onNodeWithTag("STACK_ALIGNMENT_REVIEW_LIST").assertIsDisplayed()
                     for ((file, value) in companions.zip(expected)) {
-                        val timingTag = "STACK_ALIGNMENT_TIMING_${file.path}"
-                        reviewList.performScrollToNode(hasTestTag(timingTag))
-                        val timing = compose.onNodeWithTag(timingTag).assertIsDisplayed()
+                        // Bring the lazy item into layout before asking Compose to reveal its timing text.
+                        reviewList.performScrollToKey(file.path)
+                        val timing = compose.onNodeWithTag("STACK_ALIGNMENT_TIMING_${file.path}")
+                            .performScrollTo().assertIsDisplayed()
                         if (value == null) {
                             timing.assertTextContains("Offset (ms): +125")
                             compose.onNodeWithTag("STACK_ALIGNMENT_REASON_${file.path}")
+                                .performScrollTo().assertIsDisplayed()
                                 .assertTextContains("Kept unchanged · Could not establish one consistent picture offset.")
                         } else timing.assertTextContains("Current → proposed: +0 → +${(value / 1_000).toInt()} ms")
                     }
