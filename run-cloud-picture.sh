@@ -41,6 +41,7 @@ case "$mode" in
   direct-avc-stack-ui) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-jank) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-scan) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  direct-avc-stack-controls) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -395,6 +396,9 @@ if [[ $direct_android != off ]]; then
       run_stack stack-scan-decode -e gaStackScanArm decode
       run_stack stack-scan-replay -e gaStackScanArm replay
       stack_receipt=--compare-stack-scan
+    elif [[ $mode == direct-avc-stack-controls ]]; then
+      run_stack stack-direct-avc-controls -e gaStackControls true
+      stack_receipt=--verify-stack-controls
     else
       run_stack direct-avc-stack-ui
     fi

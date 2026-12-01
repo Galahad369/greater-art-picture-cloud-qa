@@ -1671,7 +1671,28 @@ internal object CloudDirectStackProbe {
                               "        mediaSession.release()\n        if (CloudDirectStackProbe.primary === player) CloudDirectStackProbe.primary = null\n        player.release()")
     for declaration in ("data class Read(", "fun read(name: String", "fun selectedHash("):
         reader = require_replace(reader, f"    private {declaration}", f"    internal {declaration}")
+    reader = require_replace(reader, "    private val instrumentation = InstrumentationRegistry.getInstrumentation()",
+                             "    internal var onStackOutput: (() -> Unit)? = null\n"
+                             "    private val instrumentation = InstrumentationRegistry.getInstrumentation()")
+    reader = require_replace(reader, "                    outputs++\n",
+                             "                    outputs++\n                    onStackOutput?.invoke()\n")
     return decoder, service, reader, direct_avc_payload(kit, "STACK_TEST")
+
+
+def stack_control_tags(source):
+    anchors = {
+        "import androidx.compose.ui.platform.LocalContext":
+            "import androidx.compose.ui.platform.LocalContext\nimport androidx.compose.ui.platform.testTag",
+        '                .inspectElement("STACK_TRACK_LIST",':
+            '                .testTag("GA_STACK_QA_TRACKS")\n                .inspectElement("STACK_TRACK_LIST",',
+        'modifier = Modifier.inspectElement("STACK_MASTER_TIMELINE",':
+            'modifier = Modifier.testTag("GA_STACK_QA_TIMELINE").inspectElement("STACK_MASTER_TIMELINE",',
+    }
+    for before, after in anchors.items():
+        if source.count(before) != 1:
+            raise ValueError("The test-only Stack control tags require the pinned UI anchors")
+        source = source.replace(before, after, 1)
+    return source
 
 
 DIRECT_STACK_FIXTURES = {
@@ -1699,6 +1720,9 @@ def prepare_direct_avc(scratch, android=False, stack=False):
             kit, decoder.read_text(encoding="utf-8"), service.read_text(encoding="utf-8"), source)
         decoder.write_text(decoder_source, encoding="utf-8")
         service.write_text(service_source, encoding="utf-8")
+        if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-controls":
+            screen = project / "app/src/main/java/com/local/listentomusic/ui/StackScreen.kt"
+            screen.write_text(stack_control_tags(screen.read_text(encoding="utf-8")), encoding="utf-8")
         with (tests / "CloudDirectAvcStackTest.kt").open("x", encoding="utf-8") as output:
             output.write(test)
         for path, label in ((scratch / "picture-review-guard.patch", "REVIEW_PATCH"),
@@ -1979,6 +2003,50 @@ def compare_stack_scan(log):
           f"replayBudgetNs={r[5]},{r[6]} steadyDecode={str(d[7]).lower()} steadyReplay={str(r[7]).lower()}")
 
 
+def verify_stack_controls(log):
+    lines = log.read_text(encoding="utf-8").splitlines()
+
+    def receipt(label):
+        record, = [dict(token.split("=", 1) for token in line.split()[1:])
+                   for line in lines if line.startswith("STACK_CONTROLS_" + label + " ")]
+        return record
+
+    scroll, cancel, seek = (receipt(label) for label in ("SCROLL", "CANCEL", "SEEK"))
+    pid, video, applied = stack_ui_receipts(lines)
+    if (scroll["active"] != "true" or not 0 <= float(scroll["from"]) < float(scroll["to"]) < 10_000 or
+            int(scroll["scrollPosition"]) <= 0 or not 0 < int(scroll["scrollMs"]) < 10_000 or
+            int(scroll["generationDelta"]) < 0 or int(scroll["pause"]) < 0):
+        raise ValueError("The active Stack list did not scroll or no surface/transport evidence was collected")
+    take = int(cancel["take"])
+    prior = 0 if take == 1 else 594 + 882 * (take - 2)
+    last = 594 if take == 1 else prior + 882
+    at_tap, closed = (int(cancel[key]) for key in ("framesAtTap", "framesAtClose"))
+    cleanup = int(cancel["cleanupMs"])
+    if (cancel["pid"] != pid or not 1 <= take <= 6 or not prior < at_tap < last or
+            not at_tap <= closed <= last or not 0 <= cleanup <= 10_000 or
+            any(cancel.get(key) != value for key, value in {
+                "offsets": "null,null,null,125000,null,null", "activeReads": "0", "nativeProcesses": "0",
+                "noProposal": "true", "noApply": "true",
+            }.items())):
+        raise ValueError("Cancel lacked active decode evidence, leaked work, or changed an existing offset")
+    if (any(seek.get(key) != value for key, value in {
+        "blockedDuringScan": "true", "targetMs": "33000", "revisionDelta": "1",
+        "voices": "6", "source": "1920x1080",
+    }.items()) or not 32_500 <= int(seek["positionMs"]) <= 35_500 or
+            abs(int(seek["fromMs"]) - int(seek["targetMs"])) < 5_000 or
+            not 0 < int(seek["resumeMs"]) <= 10_000):
+        raise ValueError("No measured Stack seek and playback recovery after Cancel")
+    scroll_steady = (scroll["generationDelta"] == "0" and scroll["pause"] == "0" and
+                     steady_surface_playback(scroll, "scroll"))
+    cancel_steady = cancel["pause"] == "0" and steady_surface_playback(cancel, "cancelled")
+    if not (video and applied):
+        raise ValueError("A fresh scan after Cancel did not preserve qualified full playback and Apply")
+    print(f"STACK_CONTROLS_SCREEN scroll=true seekBlockedDuringScan=true seekAfterCancel=true "
+          f"cancel=true freshScan=true cleanupMs={cleanup} cancelTailFrames={closed - at_tap} "
+          f"finishedTakeAfterCancel={str(closed == last).lower()} "
+          f"scrollVideoContinuous={str(scroll_steady).lower()} cancelVideoContinuous={str(cancel_steady).lower()}")
+
+
 def verify_review_receipt(path, phase):
     suite = ET.parse(path).getroot()
     if any(suite.attrib.get(key) != value for key, value in
@@ -2040,6 +2108,7 @@ def main():
     parser.add_argument("--verify-direct-avc-stack", action="store_true", help="Require exact Quick, Review, Apply and production playback evidence")
     parser.add_argument("--compare-stack-jank", action="store_true", help="Compare Close versus Apply under the same real Stack workload")
     parser.add_argument("--compare-stack-scan", action="store_true", help="Compare live picture acquisition with paced exact-frame replay")
+    parser.add_argument("--verify-stack-controls", action="store_true", help="Verify actual scroll, Cancel, seek and fresh-scanning behavior")
     parser.add_argument("--direct-avc-low-cpu", action="store_true", help="Require all six P37 evidence hashes")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
@@ -2088,6 +2157,9 @@ def main():
         return
     if args.compare_stack_scan:
         compare_stack_scan(args.directory)
+        return
+    if args.verify_stack_controls:
+        verify_stack_controls(args.directory)
         return
     if args.verify_direct_avc_android:
         verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair",

@@ -2424,15 +2424,22 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.view.FrameMetrics
 import android.view.Window
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -2442,6 +2449,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.lifecycle.ViewModelProvider
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -2458,6 +2468,7 @@ import com.local.listentomusic.data.BackgroundScaleMode
 import com.local.listentomusic.data.FloatingWindowMode
 import com.local.listentomusic.model.MediaFile
 import com.local.listentomusic.model.MediaKind
+import com.local.listentomusic.ui.ListScrollBudget
 import com.local.listentomusic.ui.components.VideoSurfaceOwner
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -2486,8 +2497,10 @@ class CloudDirectAvcStackTest {
         val args = InstrumentationRegistry.getArguments()
         val arm = args.getString("gaStackJankArm")
         val scanArm = args.getString("gaStackScanArm")
+        val controls = args.getString("gaStackControls") == "true"
         check(arm == null || arm in setOf("close", "apply"))
         check(scanArm == null || (arm == null && scanArm in setOf("decode", "replay")))
+        check(!controls || (arm == null && scanArm == null))
         val measureJank = arm != null || scanArm != null
         val settleMs = if (measureJank) 5_000L else 2_000L
         if (arm != null) Log.i(tag, "STACK_JANK_ARM arm=$arm pid=${Process.myPid()}")
@@ -2593,6 +2606,9 @@ class CloudDirectAvcStackTest {
                 val hashes = mutableListOf<String>()
                 val suppliedAt = mutableListOf<Long>()
                 var liveReads = 0
+                val nativeTake = AtomicInteger()
+                val decoded = AtomicInteger()
+                if (controls) reader.onStackOutput = { decoded.incrementAndGet() }
                 CloudDirectStackProbe.read = { file, reference ->
                     val index = files.indexOfFirst { it.path == file.path && it.sourcePath == file.sourcePath }
                     check(index == reads.size && index in files.indices && file.clipStartMs == 0L && file.clipEndMs == null) {
@@ -2611,7 +2627,12 @@ class CloudDirectAvcStackTest {
                         saved.copy(nativeNs = System.nanoTime() - start)
                     } else {
                         liveReads++
-                        reader.read("hd/${files[index].name}", windows, deadline.get())
+                        if (controls) nativeTake.set(liveReads)
+                        try {
+                            reader.read("hd/${files[index].name}", windows, deadline.get())
+                        } finally {
+                            if (controls) nativeTake.set(0)
+                        }
                     }
                     check(input.packets == (if (index == 0) 594 else 882))
                     check(input.output == input.packets && input.raw == (if (index == 0) 576 else 864))
@@ -2627,6 +2648,14 @@ class CloudDirectAvcStackTest {
                 val stats = StackVideoStats(player, window, measureJank)
                 stats.attach()
                 try {
+                    if (controls) {
+                        checkLiveControls(player, stats, deadline, nativeTake, decoded, ::playingAll, ::offsets)
+                        reads.clear()
+                        hashes.clear()
+                        suppliedAt.clear()
+                        liveReads = 0
+                        decoded.set(0)
+                    }
                     val align = compose.onNodeWithText("Align by picture").assertIsDisplayed()
                     Thread.sleep(500)
                     val idleStart = stats.snapshot()
@@ -2743,6 +2772,107 @@ class CloudDirectAvcStackTest {
                 prefs.setFloatingWindowMode(previous.floatingWindowMode)
             }
         }
+    }
+
+    private fun checkLiveControls(
+        player: ExoPlayer,
+        stats: StackVideoStats,
+        deadline: AtomicLong,
+        nativeTake: AtomicInteger,
+        decoded: AtomicInteger,
+        playingAll: () -> Boolean,
+        offsets: () -> List<Double?>,
+    ) {
+        val controller = StackAlignmentController.state
+        val original = offsets()
+        val slider = compose.onNodeWithTag("GA_STACK_QA_TIMELINE").assertIsEnabled()
+        val list = compose.onNodeWithTag("GA_STACK_QA_TRACKS").assertIsDisplayed()
+        fun scrollRange() = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        val initialRange = scrollRange()
+        // Ensure the six fixture rows have actual scroll travel on this viewport.
+        if (onMain { initialRange.maxValue() <= initialRange.value() }) {
+            compose.onNodeWithText("reference").performClick()
+        }
+        val beforeRange = scrollRange()
+        val initialScroll = onMain { beforeRange.value().also { check(it < beforeRange.maxValue()) } }
+        val revision = onMain { StackPlayback.transportRevision }
+        val align = compose.onNodeWithText("Align by picture").assertIsDisplayed()
+        deadline.set(System.nanoTime() + 45_000_000_000L)
+        align.performClick()
+        await("Direct reader has emitted real video frames during the scan", 8_000) {
+            controller.value.running && nativeTake.get() > 0 && decoded.get() > 0
+        }
+        slider.assertIsNotEnabled().performTouchInput {
+            click(Offset(width * .55f, height / 2f))
+        }
+        check(controller.value.running && onMain { StackPlayback.transportRevision } == revision)
+
+        val scrollStart = stats.snapshot()
+        val generation = VideoSurfaceOwner.state.value.generation
+        list.performTouchInput { swipeUp(durationMillis = 350) }
+        compose.waitUntil(timeoutMillis = 7_000) { !ListScrollBudget.scrolling.value && playingAll() }
+        val afterRange = scrollRange()
+        val finalScroll = onMain { afterRange.value() }
+        val scrollEnd = stats.snapshot()
+        val generations = VideoSurfaceOwner.state.value.generation - generation
+        Log.i(tag, "STACK_CONTROLS_SCROLL active=${controller.value.running} from=$initialScroll to=$finalScroll " +
+            "generationDelta=$generations pause=${scrollEnd.pauses - scrollStart.pauses} " +
+            scrollEnd.counts.reportSince(scrollStart.counts, "scroll"))
+        check(finalScroll > initialScroll && controller.value.running && offsets() == original)
+
+        val cancelAction = requireNotNull(compose.onNodeWithText("Cancel").assertIsDisplayed()
+            .fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        fun duringTake(take: Int, frames: Int): Boolean {
+            val prior = if (take == 1) 0 else 594 + (take - 2) * 882
+            return take in 1..6 && frames in prior + 1 until (if (take == 1) 594 else prior + 882)
+        }
+        await("Cancel can overlap decoded output from a live take", 2_000) {
+            controller.value.running && duringTake(nativeTake.get(), decoded.get())
+        }
+        // Observe an active read on the same UI-thread turn that invokes Cancel.
+        val (cancelAt, cancelledTake, frameCount) = onMain {
+            val take = nativeTake.get()
+            val frames = decoded.get()
+            check(controller.value.running && duringTake(take, frames))
+            Triple(SystemClock.elapsedRealtime(), take, frames).also { check(cancelAction()) }
+        }
+        await("Cancelled scan and native reader left the acquisition slot", 10_000) {
+            !controller.value.running && nativeTake.get() == 0
+        }
+        val cancelledMs = SystemClock.elapsedRealtime() - cancelAt
+        val afterCancel = stats.snapshot()
+        val cancelledCount = decoded.get()
+        Thread.sleep(1_250)
+        check(controller.value == StackAlignmentProgress() && playingAll() && offsets() == original &&
+            decoded.get() == cancelledCount && nativeTake.get() == 0 &&
+            onMain { StackPlayback.transportRevision } == revision)
+        compose.onNodeWithText("Review offsets").assertDoesNotExist()
+        compose.onNodeWithTag("STACK_ALIGNMENT_APPLY").assertDoesNotExist()
+        align.assertIsDisplayed()
+        val settled = stats.snapshot()
+        val processes = instrumentation.uiAutomation.executeShellCommand("pidof direct-avc")
+        ParcelFileDescriptor.AutoCloseInputStream(processes).bufferedReader().use {
+            check(it.readText().isBlank()) { "A native decoder is still alive after Cancel" }
+        }
+        Log.i(tag, "STACK_CONTROLS_CANCEL pid=${Process.myPid()} take=$cancelledTake framesAtTap=$frameCount " +
+            "framesAtClose=$cancelledCount cleanupMs=$cancelledMs offsets=${offsets().us()} activeReads=0 " +
+            "nativeProcesses=0 noProposal=true noApply=true pause=${settled.pauses - scrollEnd.pauses} " +
+            settled.counts.reportSince(afterCancel.counts, "cancelled"))
+
+        val target = 33_000f
+        val oldPosition = onMain { player.currentPosition }
+        val seekAt = SystemClock.elapsedRealtime()
+        slider.assertIsEnabled().performSemanticsAction(SemanticsActions.SetProgress) { seek -> check(seek(target)) }
+        await("All six tracks and primary video resumed at the new seek position", 10_000) {
+            playingAll() && stats.lastVideoMs.get() > seekAt &&
+                onMain { player.currentPosition in 32_500..35_500 && StackPlayback.transportRevision == revision + 1 }
+        }
+        val (seekPosition, seekRevision) = onMain { player.currentPosition to StackPlayback.transportRevision }
+        stats.snapshot() // Confirm the original video size and presentation owner after the seek.
+        check(offsets() == original && controller.value == StackAlignmentProgress())
+        Log.i(tag, "STACK_CONTROLS_SEEK blockedDuringScan=true fromMs=$oldPosition targetMs=${target.toLong()} " +
+            "positionMs=$seekPosition resumeMs=${SystemClock.elapsedRealtime() - seekAt} " +
+            "revisionDelta=${seekRevision - revision} voices=6 source=1920x1080")
     }
 
     private fun saveReplay(file: File, reads: List<CloudDirectAvcAndroidTest.Read>) {

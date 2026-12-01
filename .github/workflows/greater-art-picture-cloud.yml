@@ -24,6 +24,7 @@ on:
           - direct-avc-stack-ui
           - direct-avc-stack-jank
           - direct-avc-stack-scan
+          - direct-avc-stack-controls
           - wider-reuse
           - wider-partial
           - wider-user-flow
