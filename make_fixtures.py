@@ -1657,6 +1657,7 @@ internal object CloudDirectStackProbe {
     @Volatile var onFrame: (() -> Unit)? = null
     @Volatile var holdStackScrollVideo: Boolean = false
     @Volatile var pathsOnlyReviewControl: Boolean = false
+    @Volatile var reviewApplyObserver: ((() -> Unit) -> Unit)? = null
 }
 """
     service = require_replace(service, '        player.installVideoDiagnostics("PRIMARY")',
@@ -1726,6 +1727,28 @@ def stack_scroll_hold_sources(shell, background):
     return shell, background
 
 
+def stack_review_apply_source(review):
+    def require_replace(source, anchor, replacement):
+        if source.count(anchor) != 1:
+            raise ValueError("Stack Review observer must match the pinned app")
+        return source.replace(anchor, replacement, 1)
+
+    review = require_replace(review, "import androidx.compose.runtime.Composable\n",
+                             "import androidx.compose.runtime.Composable\nimport androidx.compose.runtime.SideEffect\n")
+    review = require_replace(review, "import com.local.listentomusic.playback.StackAlignmentMethod\n",
+                             "import com.local.listentomusic.playback.CloudDirectStackProbe\n"
+                             "import com.local.listentomusic.playback.StackAlignmentMethod\n")
+    return require_replace(
+        review,
+        "                if (alignment.proposal.isNotEmpty()) {\n                    Button(onClick = onApply,",
+        """                if (alignment.proposal.isNotEmpty()) {
+                    CloudDirectStackProbe.reviewApplyObserver?.let { observe ->
+                        SideEffect { observe(onApply) }
+                    }
+                    Button(onClick = onApply,""",
+    )
+
+
 DIRECT_STACK_FIXTURES = {
     "reference.mp4": 1728, "shift-500ms.mp4": 1740, "shift-250ms.mp4": 1734,
     "unrelated.mp4": 1728, "shift-1000ms.mp4": 1752, "shift-1500ms.mp4": 1764,
@@ -1762,6 +1785,9 @@ def prepare_direct_avc(scratch, android=False, stack=False):
                 shell.read_text(encoding="utf-8"), background.read_text(encoding="utf-8"))
             shell.write_text(shell_text, encoding="utf-8")
             background.write_text(background_text, encoding="utf-8")
+        if mode == "direct-avc-stack-review":
+            review = project / "app/src/main/java/com/local/listentomusic/ui/StackAlignmentReview.kt"
+            review.write_text(stack_review_apply_source(review.read_text(encoding="utf-8")), encoding="utf-8")
         with (tests / "CloudDirectAvcStackTest.kt").open("x", encoding="utf-8") as output:
             output.write(test)
         for path, label in ((scratch / "picture-review-guard.patch", "REVIEW_PATCH"),
@@ -1894,6 +1920,7 @@ def verify_stack_stale_review(log):
     if len(blocks) != 4:
         raise ValueError("Need the paths-only challenge and both guarded real Review cases")
     seen = set()
+    interrupted_scans = []
     for arm, block in zip(("paths-only-source", "guarded-source", "guarded-primary"), blocks[1:], strict=True):
         marker, *lines = block.splitlines()
 
@@ -1916,14 +1943,16 @@ def verify_stack_stale_review(log):
                 "packets": "5004", "outputs": "5004", "scored": "4896", "evidence": ",".join(P38_STACK_HASHES),
             }.items()) or not 0 < int(proof["scannedMs"]) <= int(proof["tapToReviewMs"]) <= 45_000 or
                 scan["scanMs"] != proof["scannedMs"] or scan["timeout"] != "false" or scan["failures"] != "-" or
-                scan["completed"] != "5" or video["scanPause"] != "0" or int(video["scanPosition"]) <= 0):
+                scan["completed"] != "5" or int(video["scanPosition"]) <= 0):
             raise ValueError("No exact, live six-file Stack proposal before changing the session")
+        if video["scanPause"] != "0":
+            interrupted_scans.append(arm)
         old_guard = arm == "paths-only-source"
         source_changed_in_place = arm != "guarded-primary"
         expected = {
             "sameIds": "true", "samePrimary": str(source_changed_in_place).lower(),
             "replacedSource": str(source_changed_in_place).lower(),
-            "visibleBeforeStaleClick": str(old_guard).lower(), "consumed": "true",
+            "visibleBeforeStaleClick": str(old_guard).lower(), "entry": "app-button-onClick", "invoked": "true",
             "writes": "1" if old_guard else "0", "matchingWrite": str(old_guard).lower(),
             "applied": str(old_guard).lower(), "source": "1920x1080", "voices": "6",
             "beforeUs": "0,0,0,125000,0,0",
@@ -1936,6 +1965,8 @@ def verify_stack_stale_review(log):
         print(f"STACK_STALE_SCREEN arm={arm} reviewVisible={tested['visibleBeforeStaleClick']} "
               f"staleWrites={tested['writes']} tapToReviewMs={proof['tapToReviewMs']} scanVideo={str(steady).lower()}")
     print("STACK_STALE_REVIEW pathsOnlyUnsafe=true sourceGuarded=true primaryGuarded=true")
+    if interrupted_scans:
+        raise ValueError(f"Playback paused during Quick: {', '.join(interrupted_scans)}")
 
 
 def stack_ui_receipts(lines, action="apply"):

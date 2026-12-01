@@ -2540,9 +2540,11 @@ class CloudDirectAvcStackTest {
             prefs.setFloatingWindowMode(FloatingWindowMode.NONE)
             saved
         }
+        var reviewApply: (() -> Unit)? = null
         try {
             CloudDirectStackProbe.holdStackScrollVideo = surfaceArm == "hold"
             CloudDirectStackProbe.pathsOnlyReviewControl = staleArm == "paths-only-source"
+            if (staleArm != null) CloudDirectStackProbe.reviewApplyObserver = { reviewApply = it }
             val specs = listOf("reference" to 72_000L, "shift-500ms" to 72_500L, "shift-250ms" to 72_250L,
                 "unrelated" to 72_000L, "shift-1000ms" to 73_000L, "shift-1500ms" to 73_500L)
             val files = specs.map { (name, ms) -> fixture("$name.mp4", ms) }
@@ -2742,7 +2744,12 @@ class CloudDirectAvcStackTest {
                             "source=1920x1080 voices=6 beforeUs=${original.us()} proposedUs=${proposed.us()} " +
                             "packets=${reads.sumOf { it.packets }} outputs=${reads.sumOf { it.output }} " +
                             "scored=${reads.sumOf { it.frames.size }} evidence=${hashes.joinToString(",")}")
-                        checkStaleReview(staleArm, player, stats, files, apply)
+                        apply.assertIsDisplayed()
+                        val lateApply = onMain {
+                            CloudDirectStackProbe.reviewApplyObserver = null
+                            requireNotNull(reviewApply).also { reviewApply = null }
+                        }
+                        checkStaleReview(staleArm, player, stats, files, apply, lateApply)
                         return@use
                     }
                     val action = if (arm == "close") compose.onNodeWithText("Close").assertIsDisplayed() else apply
@@ -2810,6 +2817,7 @@ class CloudDirectAvcStackTest {
         } finally {
             CloudDirectStackProbe.holdStackScrollVideo = false
             CloudDirectStackProbe.pathsOnlyReviewControl = false
+            CloudDirectStackProbe.reviewApplyObserver = null
             CloudDirectStackProbe.read = null
             onMain { StackAlignmentController.cancel(); StackPlayback.stop() }
             context.stopService(Intent(context, PlaybackService::class.java))
@@ -2831,6 +2839,7 @@ class CloudDirectAvcStackTest {
         stats: StackVideoStats,
         files: List<MediaFile>,
         apply: SemanticsNodeInteraction,
+        lateApply: () -> Unit,
     ) {
         val pathsOnly = arm == "paths-only-source"
         val replaceSource = arm != "guarded-primary"
@@ -2838,8 +2847,6 @@ class CloudDirectAvcStackTest {
         val rejected = files[3]
         val pending = StackAlignmentController.state.value
         val before = StackPlayback.state.value
-        val staleAction = requireNotNull(apply.assertIsDisplayed().fetchSemanticsNode()
-            .config[SemanticsActions.OnClick].action)
         val changedPrimary = if (replaceSource) oldPrimary.copy(sourcePath = rejected.sourcePath) else files[1]
         val newUri = Uri.parse(changedPrimary.sourcePath)
         check(pending.proposal.size == 4 && pending.belongsTo(before))
@@ -2895,7 +2902,7 @@ class CloudDirectAvcStackTest {
         val queued = StackAlignmentController.state.value.proposal
         // The primary-change UI effect can discard the pending map before a queued click arrives.
         check((queued == pending.proposal || !pathsOnly && queued.isEmpty()) && pending.belongsTo(rebound) == pathsOnly)
-        val (handled, writes, matchingWrite) = onMain {
+        val (writes, matchingWrite) = onMain {
             val real = requireNotNull(StackPlayback.alignmentsCommand)
             var count = 0
             var exact = false
@@ -2905,15 +2912,16 @@ class CloudDirectAvcStackTest {
                 real(it)
             }
             try {
-                // Challenge a UI click already queued before Compose removed the old sheet.
-                Triple(staleAction(), count, exact)
+                // Deliver the app action captured at the original button, after its view is gone.
+                lateApply()
+                count to exact
             } finally {
                 StackPlayback.alignmentsCommand = real
             }
         }
         val finished = StackAlignmentController.state.value
         val newTimings = timings()
-        check(handled && finished.proposal.isEmpty() && finished.applied == pathsOnly)
+        check(finished.proposal.isEmpty() && finished.applied == pathsOnly)
         if (pathsOnly) {
             check(writes == 1 && matchingWrite &&
                 newTimings == listOf(0.0, 500_000.0, 250_000.0, 125_000.0, 1_000_000.0, 1_500_000.0).map { it to 1.0 })
@@ -2925,7 +2933,7 @@ class CloudDirectAvcStackTest {
         stats.snapshot() // Require the actual 1080p primary video to remain on the real background owner.
         check(timings() == newTimings)
         Log.i(tag, "STACK_STALE_ACTION sameIds=$sameIds samePrimary=$samePrimary replacedSource=$replaceSource " +
-            "visibleBeforeStaleClick=$pathsOnly pendingAtClick=${queued.size} consumed=true " +
+            "visibleBeforeStaleClick=$pathsOnly pendingAtClick=${queued.size} entry=app-button-onClick invoked=true " +
             "writes=$writes matchingWrite=$matchingWrite applied=${finished.applied} " +
             "source=1920x1080 voices=6 beforeUs=${beforeOldApply.map { it.first }.us()} " +
             "afterUs=${newTimings.map { it.first }.us()}")
