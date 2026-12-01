@@ -1655,6 +1655,7 @@ internal object CloudDirectStackProbe {
     @Volatile var read: (suspend (MediaFile, List<StackPictureWindow>?) -> StackPictureSamples?)? = null
     @Volatile var primary: androidx.media3.exoplayer.ExoPlayer? = null
     @Volatile var onFrame: (() -> Unit)? = null
+    @Volatile var holdStackScrollVideo: Boolean = false
 }
 """
     service = require_replace(service, '        player.installVideoDiagnostics("PRIMARY")',
@@ -1695,6 +1696,35 @@ def stack_control_tags(source):
     return source
 
 
+def stack_scroll_hold_sources(shell, background):
+    def replace(source, before, after):
+        if source.count(before) != 1:
+            raise ValueError("Stack surface test must match the pinned presentation code")
+        return source.replace(before, after, 1)
+
+    shell = replace(
+        shell, "                listScrolling = listScrolling,",
+        """                listScrolling = listScrolling,
+                holdOwnedStackSurface = stackPage && playback.stackCount > 0 &&
+                    com.local.listentomusic.playback.CloudDirectStackProbe.holdStackScrollVideo,""",
+    )
+    background = replace(
+        background, "    listScrolling: State<Boolean>? = null,",
+        """    listScrolling: State<Boolean>? = null,
+    holdOwnedStackSurface: Boolean = false,""",
+    )
+    background = replace(
+        background, "    val liveVideoSurface =\n        tiledStack ||",
+        """    // An already-owned primary surface is not a second wallpaper decoder.
+    val stackOwnsPrimary = holdOwnedStackSurface && usePrimaryVideoBackground &&
+        VideoSurfaceOwner.state.value.owner == "BACKGROUND"
+    val liveVideoSurface =
+        stackOwnsPrimary ||
+            tiledStack ||""",
+    )
+    return shell, background
+
+
 DIRECT_STACK_FIXTURES = {
     "reference.mp4": 1728, "shift-500ms.mp4": 1740, "shift-250ms.mp4": 1734,
     "unrelated.mp4": 1728, "shift-1000ms.mp4": 1752, "shift-1500ms.mp4": 1764,
@@ -1720,9 +1750,17 @@ def prepare_direct_avc(scratch, android=False, stack=False):
             kit, decoder.read_text(encoding="utf-8"), service.read_text(encoding="utf-8"), source)
         decoder.write_text(decoder_source, encoding="utf-8")
         service.write_text(service_source, encoding="utf-8")
-        if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-controls":
+        mode = os.environ.get("GA_PROBE_MODE")
+        if mode in ("direct-avc-stack-controls", "direct-avc-stack-scroll"):
             screen = project / "app/src/main/java/com/local/listentomusic/ui/StackScreen.kt"
             screen.write_text(stack_control_tags(screen.read_text(encoding="utf-8")), encoding="utf-8")
+        if mode == "direct-avc-stack-scroll":
+            shell = screen.with_name("GreaterArtApp.kt")
+            background = screen.parent / "components/AppBackground.kt"
+            shell_text, background_text = stack_scroll_hold_sources(
+                shell.read_text(encoding="utf-8"), background.read_text(encoding="utf-8"))
+            shell.write_text(shell_text, encoding="utf-8")
+            background.write_text(background_text, encoding="utf-8")
         with (tests / "CloudDirectAvcStackTest.kt").open("x", encoding="utf-8") as output:
             output.write(test)
         for path, label in ((scratch / "picture-review-guard.patch", "REVIEW_PATCH"),
@@ -2004,8 +2042,10 @@ def compare_stack_scan(log):
 
 
 def verify_stack_controls(log):
-    lines = log.read_text(encoding="utf-8").splitlines()
+    stack_controls_receipts(log.read_text(encoding="utf-8").splitlines())
 
+
+def stack_controls_receipts(lines):
     def receipt(label):
         record, = [dict(token.split("=", 1) for token in line.split()[1:])
                    for line in lines if line.startswith("STACK_CONTROLS_" + label + " ")]
@@ -2045,6 +2085,86 @@ def verify_stack_controls(log):
           f"cancel=true freshScan=true cleanupMs={cleanup} cancelTailFrames={closed - at_tap} "
           f"finishedTakeAfterCancel={str(closed == last).lower()} "
           f"scrollVideoContinuous={str(scroll_steady).lower()} cancelVideoContinuous={str(cancel_steady).lower()}")
+    return pid, scroll, scroll_steady, cancel_steady
+
+
+def compare_stack_scroll(log):
+    blocks = log.read_text(encoding="utf-8").split("STACK_SURFACE_ARM ")
+    if len(blocks) != 3:
+        raise ValueError("Expected exactly one detach/hold surface comparison")
+
+    def records(lines, label):
+        return [dict(token.split("=", 1) for token in line.split()[1:])
+                for line in lines if line.startswith(label + " ")]
+
+    trials = {}
+    pids = set()
+    for arm, block in zip(("detach", "hold"), blocks[1:], strict=True):
+        marker, *lines = block.splitlines()
+        pid, scroll, steady, cancel_steady = stack_controls_receipts(lines)
+        if marker != f"arm={arm} pid={pid}" or pid in pids:
+            raise ValueError("Both surface cases must run in distinct app processes")
+        pids.add(pid)
+        load, = records(lines, "STACK_SCROLL_LOAD")
+        idle, = records(lines, "STACK_SCROLL_IDLE")
+        if (load["holding"] != ("true" if arm == "hold" else "false") or load["scrollBudget"] != "true" or
+                load["swipeMs"] != "350" or not 0 < int(load["decodedAtSwipe"]) < 5_004 or
+                int(load["viewportHeight"]) <= 0):
+            raise ValueError("No qualified swipe with an active scroll budget and live analysis")
+        measurements = records(lines, "STACK_JANK_WINDOW")
+        windows = {row["phase"]: row for row in measurements}
+        if len(windows) != len(measurements) or not windows.keys() <= {"beforeScroll", "swipeSettle"}:
+            raise ValueError("Unexpected UI frame timing windows for the surface comparison")
+        for row in windows.values():
+            if (not 12 <= int(row["frames"]) or not 0 <= int(row["late"]) <= int(row["frames"]) or
+                    not 0 < int(row["durationMs"]) < 10_000 or
+                    not 0 < int(row["budgetP50Ns"]) <= int(row["budgetP95Ns"]) or
+                    int(row["overrunP50Ns"]) > int(row["overrunP95Ns"])):
+                raise ValueError("Invalid intended-vsync UI frame timing")
+        idle_ok = idle["pause"] == "0" and steady_surface_playback(idle, "beforeScroll")
+        trials[arm] = (scroll, steady, cancel_steady and idle_ok, load, windows)
+        ms = int(scroll["scrollMs"])
+        print(f"STACK_SCROLL_TRIAL arm={arm} surfaceChanges={scroll['generationDelta']} "
+              f"videoFps={1000 * int(scroll['scrollRendered']) / ms:.2f} dropped={scroll['scrollDropped']} "
+              f"gaps={scroll['scrollGaps']} scrollMs={ms} idleVideo={str(idle_ok).lower()}")
+
+    ds, dv, di, dl, dw = trials["detach"]
+    hs, hv, hi, hl, hw = trials["hold"]
+    def travel(row):
+        return float(row["to"]) - float(row["from"])
+    same_work = (
+        di and hi and dl["viewportHeight"] == hl["viewportHeight"] and
+        abs(float(ds["from"]) - float(hs["from"])) <= 1 and
+        abs(travel(ds) - travel(hs)) <= max(24, travel(ds) * .15) and
+        abs(int(dl["decodedAtSwipe"]) - int(hl["decodedAtSwipe"])) <= 882
+    )
+    if not same_work:
+        video = "unmatched"
+    elif int(ds["generationDelta"]) == 0 or dv:
+        video = "detach-not-reproduced"
+    else:
+        video = "preserved" if hv else "not-preserved"
+
+    def late_rate(window):
+        return 100 * int(window["late"]) / int(window["frames"])
+    def overrun(window):
+        return int(window["overrunP50Ns"]) / 1_000_000
+
+    ui, delta_late, delta_overrun = "unmatched", "-", "-"
+    if same_work and len(dw) == len(hw) == 2:
+        d0, d1 = dw["beforeScroll"], dw["swipeSettle"]
+        h0, h1 = hw["beforeScroll"], hw["swipeSettle"]
+        time_ok = (all(1_900 <= int(row["durationMs"]) <= 2_800 for row in (d0, h0)) and
+                   abs(int(d1["durationMs"]) - int(h1["durationMs"])) <= max(750, int(d1["durationMs"]) * .25))
+        budgets_ok = all(abs(int(a["budgetP50Ns"]) - int(b["budgetP50Ns"])) <= 2_000_000
+                         for a, b in ((d0, h0), (d1, h1)))
+        if time_ok and budgets_ok and abs(late_rate(d0) - late_rate(h0)) <= 10 and abs(overrun(d0) - overrun(h0)) <= 4:
+            late_change = (late_rate(h1) - late_rate(h0)) - (late_rate(d1) - late_rate(d0))
+            overrun_change = (overrun(h1) - overrun(h0)) - (overrun(d1) - overrun(d0))
+            ui = "regressed" if late_change > 10 or overrun_change > 3 else "no-regression-in-window"
+            delta_late, delta_overrun = f"{late_change:.2f}", f"{overrun_change:.2f}"
+    print(f"STACK_SCROLL_SURFACE_SCREEN video={video} ui={ui} "
+          f"sameWork={str(same_work).lower()} lateChangePp={delta_late} medianOverrunChangeMs={delta_overrun}")
 
 
 def verify_review_receipt(path, phase):
@@ -2109,6 +2229,7 @@ def main():
     parser.add_argument("--compare-stack-jank", action="store_true", help="Compare Close versus Apply under the same real Stack workload")
     parser.add_argument("--compare-stack-scan", action="store_true", help="Compare live picture acquisition with paced exact-frame replay")
     parser.add_argument("--verify-stack-controls", action="store_true", help="Verify actual scroll, Cancel, seek and fresh-scanning behavior")
+    parser.add_argument("--compare-stack-scroll", action="store_true", help="Compare scroll with and without retaining Stack's owned surface")
     parser.add_argument("--direct-avc-low-cpu", action="store_true", help="Require all six P37 evidence hashes")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
@@ -2160,6 +2281,9 @@ def main():
         return
     if args.verify_stack_controls:
         verify_stack_controls(args.directory)
+        return
+    if args.compare_stack_scroll:
+        compare_stack_scroll(args.directory)
         return
     if args.verify_direct_avc_android:
         verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair",

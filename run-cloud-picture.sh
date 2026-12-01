@@ -42,6 +42,7 @@ case "$mode" in
   direct-avc-stack-jank) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-scan) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-controls) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  direct-avc-stack-scroll) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -235,10 +236,15 @@ if [[ $direct_android != off ]]; then
     screen='greater-art/app/src/main/java/com/local/listentomusic/ui/StackScreen.kt'
     git -C "$source_root" apply --recount --directory="$(dirname -- "$controller")" "$scratch/picture-review-guard.patch"
     git -C "$source_root" apply --recount "$scratch/picture-live-transport.patch"
-    [[ $(git -C "$source_root" diff --name-only) == "$service"$'\n'"$controller"$'\n'"$decoder"$'\n'"$screen" ]]
+    overlay=("$service" "$controller" "$decoder" "$screen")
+    if [[ $mode == direct-avc-stack-scroll ]]; then
+      overlay+=('greater-art/app/src/main/java/com/local/listentomusic/ui/GreaterArtApp.kt'
+                'greater-art/app/src/main/java/com/local/listentomusic/ui/components/AppBackground.kt')
+    fi
+    [[ $(git -C "$source_root" diff --name-only) == $(printf '%s\n' "${overlay[@]}" | LC_ALL=C sort) ]]
     git -C "$source_root" diff --check
-    sha256sum "$source_root/$service" "$source_root/$controller" "$source_root/$decoder" "$source_root/$screen" \
-      "$(dirname -- "$test_source")/CloudDirectAvcStackTest.kt" "$test_assets/direct-stack/"*.mp4
+    (cd -- "$source_root" && sha256sum "${overlay[@]}")
+    sha256sum "$(dirname -- "$test_source")/CloudDirectAvcStackTest.kt" "$test_assets/direct-stack/"*.mp4
   fi
   git init -q "$scratch/ffmpeg"
   git -C "$scratch/ffmpeg" fetch --depth=1 https://github.com/FFmpeg/FFmpeg.git "$ffmpeg_commit"
@@ -399,6 +405,10 @@ if [[ $direct_android != off ]]; then
     elif [[ $mode == direct-avc-stack-controls ]]; then
       run_stack stack-direct-avc-controls -e gaStackControls true
       stack_receipt=--verify-stack-controls
+    elif [[ $mode == direct-avc-stack-scroll ]]; then
+      run_stack stack-scroll-detach -e gaStackSurfaceArm detach
+      run_stack stack-scroll-hold -e gaStackSurfaceArm hold
+      stack_receipt=--compare-stack-scroll
     else
       run_stack direct-avc-stack-ui
     fi

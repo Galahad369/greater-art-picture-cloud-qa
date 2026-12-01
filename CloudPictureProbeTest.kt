@@ -2476,9 +2476,14 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Rule
 import org.junit.Test
@@ -2497,14 +2502,17 @@ class CloudDirectAvcStackTest {
         val args = InstrumentationRegistry.getArguments()
         val arm = args.getString("gaStackJankArm")
         val scanArm = args.getString("gaStackScanArm")
-        val controls = args.getString("gaStackControls") == "true"
+        val surfaceArm = args.getString("gaStackSurfaceArm")
+        val controls = args.getString("gaStackControls") == "true" || surfaceArm != null
         check(arm == null || arm in setOf("close", "apply"))
         check(scanArm == null || (arm == null && scanArm in setOf("decode", "replay")))
+        check(surfaceArm == null || surfaceArm in setOf("detach", "hold"))
         check(!controls || (arm == null && scanArm == null))
         val measureJank = arm != null || scanArm != null
         val settleMs = if (measureJank) 5_000L else 2_000L
         if (arm != null) Log.i(tag, "STACK_JANK_ARM arm=$arm pid=${Process.myPid()}")
         if (scanArm != null) Log.i(tag, "STACK_SCAN_ARM arm=$scanArm pid=${Process.myPid()}")
+        if (surfaceArm != null) Log.i(tag, "STACK_SURFACE_ARM arm=$surfaceArm pid=${Process.myPid()}")
         val replayFile = context.cacheDir.resolve("ga-direct-avc-scan-control-v1.bin")
         // Read in a fresh process before the activity and all timed windows.
         val replay = if (scanArm == "replay") loadReplay(replayFile) else emptyList()
@@ -2520,6 +2528,7 @@ class CloudDirectAvcStackTest {
             saved
         }
         try {
+            CloudDirectStackProbe.holdStackScrollVideo = surfaceArm == "hold"
             val specs = listOf("reference" to 72_000L, "shift-500ms" to 72_500L, "shift-250ms" to 72_250L,
                 "unrelated" to 72_000L, "shift-1000ms" to 73_000L, "shift-1500ms" to 73_500L)
             val files = specs.map { (name, ms) -> fixture("$name.mp4", ms) }
@@ -2645,11 +2654,12 @@ class CloudDirectAvcStackTest {
                     suppliedAt += (System.nanoTime() - (deadline.get() - 45_000_000_000L)) / 1_000_000L
                     StackPictureSamples(windows, input.frames, setOf("direct-avc-low-cpu"), emptySet())
                 }
-                val stats = StackVideoStats(player, window, measureJank)
+                val stats = StackVideoStats(player, window, measureJank || surfaceArm != null)
                 stats.attach()
                 try {
                     if (controls) {
-                        checkLiveControls(player, stats, deadline, nativeTake, decoded, ::playingAll, ::offsets)
+                        checkLiveControls(player, stats, deadline, nativeTake, decoded, ::playingAll, ::offsets,
+                            measureScroll = surfaceArm != null)
                         reads.clear()
                         hashes.clear()
                         suppliedAt.clear()
@@ -2759,6 +2769,7 @@ class CloudDirectAvcStackTest {
                 }
             }
         } finally {
+            CloudDirectStackProbe.holdStackScrollVideo = false
             CloudDirectStackProbe.read = null
             onMain { StackAlignmentController.cancel(); StackPlayback.stop() }
             context.stopService(Intent(context, PlaybackService::class.java))
@@ -2782,6 +2793,7 @@ class CloudDirectAvcStackTest {
         decoded: AtomicInteger,
         playingAll: () -> Boolean,
         offsets: () -> List<Double?>,
+        measureScroll: Boolean,
     ) {
         val controller = StackAlignmentController.state
         val original = offsets()
@@ -2797,6 +2809,11 @@ class CloudDirectAvcStackTest {
         val initialScroll = onMain { beforeRange.value().also { check(it < beforeRange.maxValue()) } }
         val revision = onMain { StackPlayback.transportRevision }
         val align = compose.onNodeWithText("Align by picture").assertIsDisplayed()
+        val idleStart = if (measureScroll) stats.snapshot() else null
+        val idleEnd = idleStart?.let {
+            Thread.sleep(2_000)
+            stats.snapshot()
+        }
         deadline.set(System.nanoTime() + 45_000_000_000L)
         align.performClick()
         await("Direct reader has emitted real video frames during the scan", 8_000) {
@@ -2809,8 +2826,21 @@ class CloudDirectAvcStackTest {
 
         val scrollStart = stats.snapshot()
         val generation = VideoSurfaceOwner.state.value.generation
-        list.performTouchInput { swipeUp(durationMillis = 350) }
-        compose.waitUntil(timeoutMillis = 7_000) { !ListScrollBudget.scrolling.value && playingAll() }
+        val scrollBudgetObserved = AtomicBoolean()
+        val scrollWatch = if (measureScroll) CoroutineScope(Dispatchers.Main.immediate).launch {
+            ListScrollBudget.scrolling.collect { if (it) scrollBudgetObserved.set(true) }
+        } else null
+        val decodedAtSwipe = decoded.get()
+        var heightPx = 0
+        try {
+            list.performTouchInput {
+                heightPx = height
+                swipeUp(durationMillis = 350)
+            }
+            compose.waitUntil(timeoutMillis = 7_000) { !ListScrollBudget.scrolling.value && playingAll() }
+        } finally {
+            scrollWatch?.cancel()
+        }
         val afterRange = scrollRange()
         val finalScroll = onMain { afterRange.value() }
         val scrollEnd = stats.snapshot()
@@ -2819,6 +2849,11 @@ class CloudDirectAvcStackTest {
             "generationDelta=$generations pause=${scrollEnd.pauses - scrollStart.pauses} " +
             scrollEnd.counts.reportSince(scrollStart.counts, "scroll"))
         check(finalScroll > initialScroll && controller.value.running && offsets() == original)
+        if (measureScroll) {
+            Log.i(tag, "STACK_SCROLL_LOAD decodedAtSwipe=$decodedAtSwipe viewportHeight=$heightPx " +
+                "swipeMs=350 scrollBudget=${scrollBudgetObserved.get()} " +
+                "holding=${CloudDirectStackProbe.holdStackScrollVideo}")
+        }
 
         val cancelAction = requireNotNull(compose.onNodeWithText("Cancel").assertIsDisplayed()
             .fetchSemanticsNode().config[SemanticsActions.OnClick].action)
@@ -2850,6 +2885,13 @@ class CloudDirectAvcStackTest {
         compose.onNodeWithTag("STACK_ALIGNMENT_APPLY").assertDoesNotExist()
         align.assertIsDisplayed()
         val settled = stats.snapshot()
+        if (idleStart != null && idleEnd != null) {
+            val idleReport = idleEnd.counts.reportSince(idleStart.counts, "beforeScroll")
+            Log.i(tag, "STACK_SCROLL_IDLE pause=${idleEnd.pauses - idleStart.pauses} $idleReport")
+            // Late frame callbacks have time to arrive during the Cancel observation window.
+            stats.reportWindow("beforeScroll", idleStart, idleEnd, optional = true)
+            stats.reportWindow("swipeSettle", scrollStart, scrollEnd, optional = true)
+        }
         val processes = instrumentation.uiAutomation.executeShellCommand("pidof direct-avc")
         ParcelFileDescriptor.AutoCloseInputStream(processes).bufferedReader().use {
             check(it.readText().isBlank()) { "A native decoder is still alive after Cancel" }
@@ -3033,10 +3075,14 @@ class CloudDirectAvcStackTest {
                     pauses, System.nanoTime())
             }
         }
-        fun reportWindow(phase: String, before: Sample, after: Sample) {
+        fun reportWindow(phase: String, before: Sample, after: Sample, optional: Boolean = false) {
             val measured = synchronized(metricsLock) {
                 check(uiTimings.size < 8_000)
                 uiTimings.filter { it.startNs in before.nanos until after.nanos }
+            }
+            if (optional && measured.size < 12) {
+                Log.i(tag, "STACK_SCROLL_SHORT phase=$phase frames=${measured.size}")
+                return
             }
             check(measured.size >= 12) { "Not enough intended-vsync measurements for $phase: ${measured.size}" }
             fun percentile(percent: Int, field: (UiTiming) -> Long): Long {
