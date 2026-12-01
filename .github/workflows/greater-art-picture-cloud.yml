@@ -28,6 +28,7 @@ on:
           - direct-avc-stack-scroll
           - direct-avc-stack-review
           - direct-avc-stack-trace
+          - direct-avc-stack-steady
           - wider-reuse
           - wider-partial
           - wider-user-flow

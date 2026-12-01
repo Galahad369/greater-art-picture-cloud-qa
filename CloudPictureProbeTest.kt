@@ -2514,6 +2514,7 @@ class CloudDirectAvcStackTest {
         val scanArm = args.getString("gaStackScanArm")
         val surfaceArm = args.getString("gaStackSurfaceArm")
         val staleArm = args.getString("gaStackStaleReview")
+        val steadyArm = args.getString("gaStackSteady")
         val traceStack = args.getString("gaStackTrace") == "true"
         val controls = args.getString("gaStackControls") == "true" || surfaceArm != null
         check(arm == null || arm in setOf("close", "apply"))
@@ -2523,12 +2524,15 @@ class CloudDirectAvcStackTest {
         check(staleArm == null || (arm == null && scanArm == null && !controls &&
             staleArm in setOf("paths-only-source", "guarded-source", "guarded-primary")))
         check(!traceStack || (arm == "apply" && Trace.isEnabled()))
-        val measureJank = arm != null || scanArm != null
+        check(steadyArm == null || (steadyArm in setOf("play", "quick") && arm == null &&
+            scanArm == null && !controls && staleArm == null && !traceStack))
+        val measureJank = arm != null || scanArm != null || steadyArm != null
         val settleMs = if (measureJank) 5_000L else 2_000L
         if (arm != null) Log.i(tag, "STACK_JANK_ARM arm=$arm pid=${Process.myPid()}")
         if (scanArm != null) Log.i(tag, "STACK_SCAN_ARM arm=$scanArm pid=${Process.myPid()}")
         if (surfaceArm != null) Log.i(tag, "STACK_SURFACE_ARM arm=$surfaceArm pid=${Process.myPid()}")
         if (staleArm != null) Log.i(tag, "STACK_REVIEW_ARM arm=$staleArm pid=${Process.myPid()}")
+        if (steadyArm != null) Log.i(tag, "STACK_STEADY_ARM arm=$steadyArm pid=${Process.myPid()}")
         val replayFile = context.cacheDir.resolve("ga-direct-avc-scan-control-v1.bin")
         // Read in a fresh process before the activity and all timed windows.
         val replay = if (scanArm == "replay") loadReplay(replayFile) else emptyList()
@@ -2634,6 +2638,7 @@ class CloudDirectAvcStackTest {
                 val hashes = mutableListOf<String>()
                 val suppliedAt = mutableListOf<Long>()
                 var liveReads = 0
+                val steadyReadStarts = AtomicInteger()
                 val nativeTake = AtomicInteger()
                 val decoded = AtomicInteger()
                 val swipeGate = if (surfaceArm != null) SwipeDecodeGate() else null
@@ -2667,6 +2672,7 @@ class CloudDirectAvcStackTest {
                             swipeGate.release.await()
                         }
                         liveReads++
+                        if (steadyArm != null) steadyReadStarts.incrementAndGet()
                         if (controls) nativeTake.set(liveReads)
                         try {
                             reader.read("hd/${files[index].name}", windows, deadline.get())
@@ -2699,17 +2705,71 @@ class CloudDirectAvcStackTest {
                     }
                     val align = compose.onNodeWithText("Align by picture").assertIsDisplayed()
                     Thread.sleep(500)
+                    if (steadyArm != null) {
+                        // Fixed preconditioning. Never choose a favorable frame window after seeing the results.
+                        Thread.sleep(30_000)
+                        val seekAt = SystemClock.elapsedRealtime()
+                        onMain { StackPlayback.seek(1_000L) }
+                        await("Same scene ready on all six tracks") {
+                            onMain { player.currentPosition in 900L..4_000L } && playingAll() &&
+                                stats.lastVideoMs.get() > seekAt
+                        }
+                        val untilPre = 10_000L - onMain { player.currentPosition }
+                        if (untilPre > 100L) Thread.sleep(untilPre - 100L)
+                        await("Reach fixed ten-second scene") { onMain { player.currentPosition >= 10_000L } }
+                        check(playingAll() && offsets() == original && !StackAlignmentController.state.value.running)
+                    }
+                    val sceneLease = if (steadyArm != null) VideoSurfaceOwner.state.value.generation else -1L
+                    val sceneHz = if (steadyArm != null) onMain { requireNotNull(window.decorView.display).refreshRate } else 0f
                     val idleStart = stats.snapshot()
                     if (traceStack) Trace.beginAsyncSection("GA_STACK_IDLE", 1)
                     Thread.sleep(settleMs)
                     if (traceStack) Trace.endAsyncSection("GA_STACK_IDLE", 1)
                     val scanStart = stats.snapshot()
+                    var sceneEnd: Sample? = null
+                    var sceneRunning = false
+                    var sceneReads = 0
+                    fun finishScene() {
+                        sceneEnd = stats.snapshot()
+                        sceneRunning = StackAlignmentController.state.value.running
+                        sceneReads = steadyReadStarts.get()
+                        check(playingAll() && VideoSurfaceOwner.state.value.generation == sceneLease &&
+                            offsets() == original && onMain { requireNotNull(window.decorView.display).refreshRate == sceneHz }) {
+                            "Fixed-scene tracks, surface, display rate or timings changed"
+                        }
+                    }
+                    fun reportScene() {
+                        val end = sceneEnd ?: run {
+                            Log.i(tag, "STACK_STEADY_SHORT arm=$steadyArm")
+                            return
+                        }
+                        Log.i(tag, "STACK_STEADY_SCENE voices=6 source=1920x1080 warmMs=30000 hz=$sceneHz " +
+                            "preAt=${idleStart.counts.position} workAt=${scanStart.counts.position} endAt=${end.counts.position} " +
+                            "runningEnd=$sceneRunning starts=$sceneReads prePause=${scanStart.pauses - idleStart.pauses} " +
+                            "workPause=${end.pauses - scanStart.pauses} " + scanStart.counts.reportSince(idleStart.counts, "pre") +
+                            " " + end.counts.reportSince(scanStart.counts, "work"))
+                        stats.reportWindow("pre", idleStart, scanStart, marker = "STACK_STEADY_UI")
+                        stats.reportWindow("work", scanStart, end, marker = "STACK_STEADY_UI")
+                    }
+                    if (steadyArm == "play") {
+                        Thread.sleep(5_000)
+                        finishScene()
+                        check(!sceneRunning && sceneReads == 0 && reads.isEmpty())
+                        Thread.sleep(350) // Drain callbacks for intended vsync before the measured boundary.
+                        reportScene()
+                        return@use
+                    }
                     val tap = SystemClock.elapsedRealtime()
                     deadline.set(System.nanoTime() + 45_000_000_000L)
                     if (traceStack) Trace.beginAsyncSection("GA_STACK_SCAN", 2)
                     align.performClick()
                     await("Picture analysis started", 5_000) { StackAlignmentController.state.value.running }
-                    await("Six-clip Quick result", 47_000) { !StackAlignmentController.state.value.running }
+                    await("Six-clip Quick result", 47_000) {
+                        if (steadyArm == "quick" && sceneEnd == null && System.nanoTime() - scanStart.nanos >= 5_000_000_000L) {
+                            finishScene()
+                        }
+                        !StackAlignmentController.state.value.running
+                    }
                     if (traceStack) Trace.endAsyncSection("GA_STACK_SCAN", 2)
                     val scanMs = SystemClock.elapsedRealtime() - tap
                     val scanEnd = stats.snapshot()
@@ -2811,6 +2871,7 @@ class CloudDirectAvcStackTest {
                         stats.reportWindow("scan", scanStart, scanEnd)
                         stats.reportWindow("post", postStart, postEnd)
                         stats.reportWindow("settled", postEnd, settledEnd)
+                        if (steadyArm == "quick") reportScene()
                     }
                     if (scanArm != null) {
                         val sourceReads = if (scanArm == "decode") reads else replay
@@ -3262,7 +3323,8 @@ class CloudDirectAvcStackTest {
                     pauses, System.nanoTime())
             }
         }
-        fun reportWindow(phase: String, before: Sample, after: Sample, optional: Boolean = false) {
+        fun reportWindow(phase: String, before: Sample, after: Sample, optional: Boolean = false,
+                         marker: String = "STACK_JANK_WINDOW") {
             val measured = synchronized(metricsLock) {
                 check(uiTimings.size < 8_000)
                 uiTimings.filter { it.startNs in before.nanos until after.nanos }
@@ -3281,7 +3343,7 @@ class CloudDirectAvcStackTest {
                 "mainDelay" to UiTiming::delayNs, "layout" to UiTiming::layoutNs, "draw" to UiTiming::drawNs,
                 "sync" to UiTiming::syncNs, "gpu" to UiTiming::gpuNs, "swap" to UiTiming::swapNs)
                 .joinToString(" ") { (name, field) -> "${name}P95Ns=${percentile(95, field)}" }
-            Log.i(tag, "STACK_JANK_WINDOW phase=$phase frames=${measured.size} late=$missed " +
+            Log.i(tag, "$marker phase=$phase frames=${measured.size} late=$missed " +
                 "durationMs=${(after.nanos - before.nanos) / 1_000_000} " +
                 "overrunP50Ns=${percentile(50) { it.totalNs - it.budgetNs }} " +
                 "overrunP95Ns=${percentile(95) { it.totalNs - it.budgetNs }} " +

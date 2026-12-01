@@ -45,6 +45,7 @@ case "$mode" in
   direct-avc-stack-scroll) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-review) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-trace) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  direct-avc-stack-steady) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -430,6 +431,21 @@ if [[ $direct_android != off ]]; then
           tee -a "$scratch/direct-review.log"
       done
       python3 -B "$kit/make_fixtures.py" --verify-stack-stale-review "$scratch/direct-review.log"
+      exit 0
+    elif [[ $mode == direct-avc-stack-steady ]]; then
+      # Use the first fixed playback-only control. Do not retry until a baseline happens to look quiet.
+      for arm in play quick; do
+        run_stack "stack-steady-$arm" -e gaStackSteady "$arm"
+        "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' |
+          awk -v prefix="STACK_STEADY_ARM arm=$arm pid=" 'index($0, prefix) == 1 { seen=1 } seen' |
+          tee -a "$scratch/steady-scene.log"
+        python3 -B "$kit/make_fixtures.py" --stack-steady "$arm" "$scratch/steady-scene.log" |
+          tee "$scratch/steady-verdict"
+        if [[ $arm == play ]] && ! grep -Fxq 'STACK_STEADY_NEXT runQuick=true' "$scratch/steady-verdict"; then
+          grep -Fxq 'STACK_STEADY_NEXT runQuick=false' "$scratch/steady-verdict"
+          exit 0
+        fi
+      done
       exit 0
     elif [[ $mode == direct-avc-stack-trace ]]; then
       # Trace the guest scheduler and frame timeline, not the host scheduler;

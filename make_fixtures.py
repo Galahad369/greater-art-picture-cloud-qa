@@ -2358,6 +2358,88 @@ def verify_stack_trace(log, processor, trace, host_stats=None):
     report_stack_guest_waits(records, query("schedule", stack_schedule_query(records)))
 
 
+def check_stack_steady(log, stage):
+    """Fixed-scene playback control first; never select a quieter window after the fact."""
+    blocks = log.read_text(encoding="utf-8").split("STACK_STEADY_ARM ")[1:]
+    arms = ("play",) if stage == "play" else ("play", "quick")
+    if len(blocks) != len(arms):
+        raise ValueError("Missing or repeated fixed-scene arm")
+    results = {}
+    pids = set()
+    full_video = full_apply = settled = False
+    for arm, block in zip(arms, blocks, strict=True):
+        header, *lines = block.splitlines()
+        match = re.fullmatch(rf"arm={arm} pid=([1-9][0-9]*)", header)
+        if not match or match[1] in pids:
+            raise ValueError("Wrong arm or reused process in fixed-scene check")
+        pids.add(match[1])
+        if arm == "quick":
+            pid, full_video, full_apply = stack_ui_receipts(lines)
+            _, settled = stack_jank_windows(lines, arm)
+            if pid != match[1]:
+                raise ValueError("Playback and fixed scene came from different processes")
+            if "STACK_STEADY_SHORT arm=quick" in lines:
+                quick, = [line for line in lines if line.startswith("STACK_AVC_SCAN ")]
+                if int(dict(token.split("=", 1) for token in quick.split()[1:])["scanMs"]) >= 5_000:
+                    raise ValueError("The five-second observation is missing from a long Quick scan")
+                print("STACK_STEADY_SCREEN result=short-exposure matched=false")
+                return
+        def records(label):
+            return [dict(item.split("=", 1) for item in line.split()[1:])
+                    for line in lines if line.startswith(label + " ")]
+
+        scene, = records("STACK_STEADY_SCENE")
+        ui_rows = records("STACK_STEADY_UI")
+        if (scene["source"] != "1920x1080" or scene["voices"] != "6" or scene["warmMs"] != "30000" or
+                tuple(row["phase"] for row in ui_rows) != ("pre", "work") or
+                (arm == "play" and (scene["starts"] != "0" or scene["runningEnd"] != "false"))):
+            raise ValueError("Wrong scene, active control, missing or unordered UI windows")
+        points = [int(scene[k]) for k in ("preAt", "workAt", "endAt")]
+        hz = float(scene["hz"])
+        if not 30 <= hz <= 240 or points != sorted(points):
+            raise ValueError("Invalid measured display or playhead")
+        same_scene = max(abs(a - b) for a, b in zip(points, (10_000, 15_000, 20_000))) <= 250
+        observed = []
+        for i, row in enumerate(ui_rows):
+            phase = row["phase"]
+            duration, frames, late, median, p95, budget = (int(row[k]) for k in
+                ("durationMs", "frames", "late", "overrunP50Ns", "overrunP95Ns", "budgetP50Ns"))
+            if (duration <= 0 or frames < 12 or not 0 <= late <= frames or median > p95 or budget <= 0 or
+                    int(scene[phase + "Position"]) != points[i + 1] - points[i] or
+                    abs(int(scene[phase + "Ms"]) - duration) > 10):
+                raise ValueError(f"Inconsistent fixed-scene evidence: {arm}/{phase}")
+            video = steady_surface_playback(scene, phase) and scene[phase + "Pause"] == "0"
+            covered = frames >= 90 and scene[phase + "Missing"] == "0"
+            rate = 100 * late / frames
+            quiet = covered and rate <= 10 and median <= 0 and abs(budget - 1e9 / hz) <= 2e6
+            same_scene &= abs(duration - 5_000) <= 250
+            observed.append(dict(video=video, covered=covered, rate=rate, median=median, budget=budget, quiet=quiet))
+            print(f"STACK_STEADY_PHASE arm={arm} phase={phase} video={str(video).lower()} "
+                  f"quietUI={str(quiet).lower()} late={late}/{frames} overrunP50Ms={median/1e6:.2f} "
+                  f"budgetP50Ms={budget/1e6:.2f} startMs={points[i]} endMs={points[i+1]}")
+        pre, work = observed
+        complete = arm == "play" or (scene["runningEnd"] == "true" and 1 <= int(scene["starts"]) <= 6)
+        results[arm] = points, hz, same_scene and complete, pre, work
+        if arm == "play":
+            proceed = same_scene and all(window["video"] and window["quiet"] for window in observed)
+            if stage == "play":
+                print(f"STACK_STEADY_NEXT runQuick={str(proceed).lower()}")
+                return
+            if not proceed:
+                raise ValueError("Quick ran without a qualified play-only control")
+
+    p_points, p_hz, _, p_pre, p_work = results["play"]
+    q_points, q_hz, q_scene, q_pre, q_work = results["quick"]
+    matched = (q_scene and q_pre["video"] and q_pre["quiet"] and q_work["covered"] and abs(q_hz - p_hz) < 1 and
+               max(abs(a - b) for a, b in zip(q_points, p_points)) <= 125 and
+               abs(q_pre["rate"] - p_pre["rate"]) <= 10 and abs(q_pre["median"] - p_pre["median"]) <= 4e6 and
+               abs(q_pre["budget"] - p_pre["budget"]) <= 2e6)
+    print(f"STACK_STEADY_SCREEN matched={str(matched).lower()} "
+          f"workDeltaPp={q_work['rate']-p_work['rate']:.2f} workDeltaP50Ms={(q_work['median']-p_work['median'])/1e6:.2f} "
+          f"quickWorkQuiet={str(q_work['quiet']).lower()} quickWorkVideo={str(q_work['video']).lower()} "
+          f"fullVideo={str(full_video).lower()} fullApply={str(full_apply).lower()} settledVideo={str(settled).lower()}")
+
+
 def compare_stack_jank(log):
     blocks = log.read_text(encoding="utf-8").split("STACK_JANK_ARM ")
     if len(blocks) != 3:
@@ -2646,6 +2728,8 @@ def main():
     parser.add_argument("--verify-stack-stale-review", action="store_true", help="Check that a real old Review cannot apply after the source or primary changes")
     parser.add_argument("--verify-stack-trace", type=Path, nargs=2, metavar=("PROCESSOR", "TRACE"),
                         help="Report Android scheduler and FrameTimeline summaries for the live Stack scan")
+    parser.add_argument("--stack-steady", choices=("play", "quick"),
+                        help="Qualify the fixed playback scene before comparing it with the same scene during Quick")
     parser.add_argument("--sample-stack-host", nargs=2, metavar=("EMULATOR_PID", "ADB"),
                         help="Sample only the test emulator's host vCPU scheduler counters")
     parser.add_argument("--stack-host-stats", type=Path, help="Local scratch host scheduler samples for the trace")
@@ -2709,6 +2793,9 @@ def main():
         return
     if args.sample_stack_host:
         sample_stack_host(args.directory, *args.sample_stack_host)
+        return
+    if args.stack_steady:
+        check_stack_steady(args.directory, args.stack_steady)
         return
     if args.verify_stack_trace:
         verify_stack_trace(args.directory, *args.verify_stack_trace, host_stats=args.stack_host_stats)
