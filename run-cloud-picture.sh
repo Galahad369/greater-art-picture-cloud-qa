@@ -322,8 +322,17 @@ serial='emulator-5554'
 "$emulator" -avd "$avd_name" -port 5554 -accel on -cores 3 -memory 4096 -gpu software \
   -no-window -no-audio -no-boot-anim -no-snapshot >"$scratch/boot.log" 2>&1 &
 emu_pid=$!
+stack_host_sampler=
+stop_stack_host_sampler() {
+  if [[ -n $stack_host_sampler ]]; then
+    kill -TERM "$stack_host_sampler" 2>/dev/null || true
+    wait "$stack_host_sampler" || true
+    stack_host_sampler=
+  fi
+}
 finish() {
   local status=$?
+  stop_stack_host_sampler
   if (( status != 0 )); then tail -n 45 "$scratch/boot.log" >&2 || true; fi
   kill "$emu_pid" 2>/dev/null || true
   wait "$emu_pid" 2>/dev/null || true
@@ -461,7 +470,10 @@ data_sources {
 data_sources { config { name: "android.surfaceflinger.frametimeline" target_buffer: 1 } }
 PERFETTO_CONFIG
       "$adb" -s "$serial" shell -T perfetto --is_detached="$trace_key"
+      python3 -B "$kit/make_fixtures.py" --sample-stack-host "$emu_pid" "$adb" "$scratch/stack-host.json" &
+      stack_host_sampler=$!
       run_stack stack-frame-trace -e gaStackJankArm apply -e gaStackTrace true
+      stop_stack_host_sampler
       timeout 30s "$adb" -s "$serial" shell -T perfetto --attach="$trace_key" --stop
       "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' | tee "$scratch/direct-stack.log"
       "$adb" -s "$serial" pull "$trace_guest" "$scratch/stack.pftrace"
@@ -476,7 +488,7 @@ PERFETTO_CONFIG
       unzip -p "$scratch/perfetto.zip" "$perfetto_member" >"$scratch/ga-trace-processor"
       chmod 700 "$scratch/ga-trace-processor"
       python3 -B "$kit/make_fixtures.py" --verify-stack-trace "$scratch/ga-trace-processor" "$scratch/stack.pftrace" \
-        "$scratch/direct-stack.log"
+        --stack-host-stats "$scratch/stack-host.json" "$scratch/direct-stack.log"
       exit 0
     else
       run_stack direct-avc-stack-ui

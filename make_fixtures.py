@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import random
 import re
+import signal
 from statistics import median
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 
 
@@ -2078,6 +2080,12 @@ WITH windows AS (
   FROM frame_work f
   LEFT JOIN thread_state t ON t.utid = f.utid AND t.dur > 0
     AND t.ts < f.ts + f.dur AND t.ts + t.dur > f.ts
+), render_waits AS (
+  SELECT f.phase, MAX(f.ts, t.ts) AS lo, MIN(f.ts + f.dur, t.ts + t.dur) AS hi, f.utid
+  FROM frame_work f
+  JOIN thread_state t ON t.utid = f.utid AND t.dur > 0
+    AND t.ts < f.ts + f.dur AND t.ts + t.dur > f.ts
+  WHERE f.role = 'RenderThread' AND t.state IN ('R', 'R+')
 )
 SELECT 'window' AS kind, phase, '' AS label, 1 AS samples, dur AS v1, ts AS v2, 0 AS v3, 0 AS v4 FROM windows
 UNION ALL
@@ -2089,6 +2097,24 @@ SELECT 'work', phase, role, 1, dur,
   SUM(CASE WHEN state IN ('R', 'R+') THEN overlap ELSE 0 END),
   COALESCE(SUM(overlap), 0)
   FROM state_parts GROUP BY phase, id, dur, role
+UNION ALL
+SELECT 'ready', phase, '', 1, lo, hi, utid, 0 FROM render_waits
+UNION ALL
+SELECT 'scheduled', w.phase, CASE
+    WHEN s.utid = 0 OR t.is_idle = 1 OR t.tid = 0 THEN 'idle'
+    WHEN p.pid = {pid} AND t.name = 'RenderThread' THEN 'app-render'
+    WHEN p.pid = {pid} AND t.tid = p.pid THEN 'app-ui'
+    WHEN p.pid = {pid} AND t.name GLOB 'ExoPlayer*' THEN 'app-media'
+    WHEN p.pid = {pid} THEN 'app-worker'
+    WHEN t.name = 'direct-avc' OR p.name GLOB '*/ga-direct-avc/direct-avc' THEN 'picture-reader'
+    WHEN p.name GLOB '*surfaceflinger' OR p.name GLOB '*graphics.composer*' THEN 'guest-display'
+    WHEN p.name GLOB 'media*' OR p.name GLOB '*media.c2*' THEN 'guest-media'
+    ELSE 'other'
+  END, 1, MAX(w.ts, s.ts), MIN(w.ts + w.dur, s.ts + s.dur), s.cpu, s.utid
+  FROM windows w
+  JOIN sched_slice s ON s.dur > 0 AND s.ts < w.ts + w.dur AND s.ts + s.dur > w.ts
+  LEFT JOIN thread t USING (utid)
+  LEFT JOIN process p USING (upid)
 UNION ALL
 SELECT 'loss', '', name, value, 0, 0, 0, 0
   FROM stats s WHERE value > 0 AND (
@@ -2141,7 +2167,161 @@ def report_stack_trace(records, frame_windows):
     print("STACK_TRACE_SCREEN sameProcess=true scheduledSlices=true causalClaim=false")
 
 
-def verify_stack_trace(log, processor, trace):
+def report_stack_guest_waits(records):
+    phases = ("idle", "scan", "settled")
+    core_ids = {0, 1, 2}  # The diagnostic guest is started with -cores 3.
+    qualified = 0
+    for phase in phases:
+        rows = [r for r in records if r["phase"] == phase]
+        waits = sorted((int(r["v1"]), int(r["v2"]), int(r["v3"])) for r in rows if r["kind"] == "ready")
+        wait_ns = sum(hi - lo for lo, hi, _ in waits)
+        if (wait_ns != sum(int(r["v3"]) for r in rows if r["kind"] == "work" and r["label"] == "RenderThread")
+                or any(hi <= lo for lo, hi, _ in waits)
+                or any(a[1] > b[0] for a, b in zip(waits, waits[1:]))
+                or len({tid for _, _, tid in waits}) > 1):
+            raise ValueError(f"Trace does not describe one non-overlapping RenderThread wait sequence in {phase}")
+        if not waits:
+            print(f"STACK_GUEST_WAIT phase={phase} readyMs=0.00 qualified=true")
+            qualified += 1
+            continue
+        scheduled = [r for r in rows if r["kind"] == "scheduled"]
+        if {int(r["v3"]) for r in scheduled} != core_ids:
+            print(f"STACK_GUEST_WAIT phase={phase} qualified=false why=missing_core")
+            continue
+        totals, busy_events = {}, {}
+        coverage = []
+        for cpu in sorted(core_ids):
+            slices = sorted((int(r["v1"]), int(r["v2"]), r["label"], int(r["v4"]))
+                            for r in scheduled if int(r["v3"]) == cpu)
+            if any(hi <= lo for lo, hi, _, _ in slices) or any(a[1] > b[0] for a, b in zip(slices, slices[1:])):
+                raise ValueError(f"Inconsistent guest CPU slices in {phase}")
+            covered, i, j = 0, 0, 0
+            while i < len(waits) and j < len(slices):
+                w_start, w_end, waiter = waits[i]
+                s_start, s_end, group, running = slices[j]
+                lo, hi = max(w_start, s_start), min(w_end, s_end)
+                if lo < hi:
+                    if waiter == running:
+                        raise ValueError(f"RenderThread appears to be running while runnable in {phase}")
+                    covered += hi - lo
+                    totals[group] = totals.get(group, 0) + hi - lo
+                    if group != "idle":
+                        busy_events[lo] = busy_events.get(lo, 0) + 1
+                        busy_events[hi] = busy_events.get(hi, 0) - 1
+                if w_end <= s_end:
+                    i += 1
+                if s_end <= w_end:
+                    j += 1
+            coverage.append(covered / wait_ns)
+        all_busy, active, last = 0, 0, 0
+        for ts, delta in sorted(busy_events.items()):
+            if active == len(core_ids):
+                all_busy += ts - last
+            active += delta
+            last = ts
+        eligible = min(coverage) >= .95
+        qualified += eligible
+        available = len(core_ids) * wait_ns
+        parts = " ".join(f"{key}Pct={100 * value / available:.2f}" for key, value in sorted(totals.items()))
+        print(f"STACK_GUEST_WAIT phase={phase} readyMs={wait_ns / 1e6:.2f} qualified={str(eligible).lower()} "
+              f"minCoreCoveragePct={100 * min(coverage):.2f} allBusyPct={100 * all_busy / wait_ns:.2f} {parts}")
+    print(f"STACK_GUEST_SCREEN qualifiedPhases={qualified}/{len(phases)} causalClaim=false")
+
+
+def guest_uptime_bracket(adb):
+    bounds = []
+    for _ in range(3):
+        begin = time.monotonic_ns()
+        text = subprocess.check_output(
+            [adb, "-s", "emulator-5554", "shell", "-T", "cat", "/proc/uptime"],
+            encoding="ascii", timeout=2, stderr=subprocess.DEVNULL,
+        )
+        end = time.monotonic_ns()
+        match = re.match(r"(\d+)\.(\d{2})\s", text)
+        if match is None:
+            raise ValueError("Unexpected guest uptime format")
+        whole, fraction = match.groups()
+        uptime_ns = int(whole) * 1_000_000_000 + int(fraction) * 10_000_000
+        # /proc/uptime rounds down to centiseconds. Include all of the ADB round trip.
+        bounds.append((begin - uptime_ns - 10_000_000, end - uptime_ns))
+    return min(bounds, key=lambda span: span[1] - span[0])
+
+
+def sample_stack_host(destination, launcher, adb):
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("RUNNER_OS") != "Linux" or not launcher.isdecimal() or int(launcher) <= 1
+            or not destination.resolve().is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())):
+        raise ValueError("Host sampler is limited to this hosted test's emulator and scratch")
+    stopped = False
+
+    def stop(_signal, _frame):
+        nonlocal stopped
+        stopped = True
+
+    signal.signal(signal.SIGTERM, stop)
+    sample = {"why": "counters_unavailable"}
+    try:
+        proc = Path("/proc") / launcher
+        if not (proc / "exe").resolve().name.startswith("qemu-system-x86_64"):
+            children = (proc / "task" / launcher / "children").read_text(encoding="ascii").split()
+            proc, = [Path("/proc") / child for child in children if child.isdecimal()
+                     and (Path("/proc") / child / "exe").resolve().name.startswith("qemu-system-x86_64")]
+        cores = {}
+        for task in (proc / "task").iterdir():
+            name = (task / "comm").read_text(encoding="ascii").strip()
+            match = re.fullmatch(r"CPU ([0-2])/KVM", name)
+            if match:
+                cores[int(match[1])] = task / "schedstat"
+        if set(cores) == {0, 1, 2}:
+            start_clock = guest_uptime_bracket(adb)
+            limit = time.monotonic() + 190
+            snapshots = []
+            while not stopped and time.monotonic() < limit:
+                begin = time.monotonic_ns()
+                counters = [list(map(int, cores[i].read_text(encoding="ascii").split())) for i in sorted(cores)]
+                snapshots.append((begin, time.monotonic_ns(), counters))
+                time.sleep(.25)
+            sample = {"clock": [start_clock, guest_uptime_bracket(adb)], "snapshots": snapshots}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Hosted kernels and emulator builds do not all expose these counters.
+        pass
+    with destination.open("x", encoding="utf-8") as output:
+        json.dump(sample, output)
+
+
+def report_stack_host(sample, records):
+    if "clock" not in sample:
+        print("STACK_HOST_SCREEN available=false why=counters_unavailable")
+        return
+    low, high = min(a for a, _ in sample["clock"]), max(b for _, b in sample["clock"])
+    if high < low or high - low > 100_000_000:
+        print("STACK_HOST_SCREEN available=false why=clock_uncertain")
+        return
+    qualified = 0
+    for row in records:
+        if row["kind"] != "window":
+            continue
+        phase = row["phase"]
+        duration, start = int(row["v1"]), int(row["v2"])
+        inside = [s for s in sample["snapshots"] if s[0] >= start + high and s[1] <= start + duration + low]
+        if len(inside) < 2 or inside[-1][0] - inside[0][1] < .80 * duration:
+            print(f"STACK_HOST_PHASE phase={phase} available=false why=insufficient_coverage")
+            continue
+        first, last = inside[0], inside[-1]
+        elapsed = last[0] - first[1]
+        deltas = [tuple(b - a for a, b in zip(before, after, strict=True))
+                  for before, after in zip(first[2], last[2], strict=True)]
+        if len(deltas) != 3 or any(cpu <= 0 or wait < 0 or slices <= 0 for cpu, wait, slices in deltas):
+            print(f"STACK_HOST_PHASE phase={phase} available=false why=counters_not_advancing")
+            continue
+        qualified += 1
+        cpu_ns, wait_ns, _ = map(sum, zip(*deltas, strict=True))
+        print(f"STACK_HOST_PHASE phase={phase} available=true coveredMs={elapsed / 1e6:.2f} "
+              f"vcpuCpuMs={cpu_ns / 1e6:.2f} vcpuRunqueueMs={wait_ns / 1e6:.2f}")
+    print(f"STACK_HOST_SCREEN qualifiedPhases={qualified}/3 clockBoundMs={(high - low) / 1e6:.2f} causalClaim=false")
+
+
+def verify_stack_trace(log, processor, trace, host_stats=None):
     lines = log.read_text(encoding="utf-8").splitlines()
     pid, _, _ = stack_ui_receipts(lines)
     windows, _ = stack_jank_windows(lines, "trace")
@@ -2149,7 +2329,14 @@ def verify_stack_trace(log, processor, trace):
         [str(processor), "query", "--format", "csv", str(trace), stack_trace_query(int(pid))],
         encoding="utf-8", timeout=60,
     )
-    report_stack_trace(list(csv.DictReader(output.splitlines())), windows)
+    records = list(csv.DictReader(output.splitlines()))
+    report_stack_trace(records, windows)
+    report_stack_guest_waits(records)
+    if host_stats is not None:
+        if host_stats.is_file():
+            report_stack_host(json.loads(host_stats.read_text(encoding="utf-8")), records)
+        else:
+            print("STACK_HOST_SCREEN available=false why=sample_missing")
 
 
 def compare_stack_jank(log):
@@ -2440,6 +2627,9 @@ def main():
     parser.add_argument("--verify-stack-stale-review", action="store_true", help="Check that a real old Review cannot apply after the source or primary changes")
     parser.add_argument("--verify-stack-trace", type=Path, nargs=2, metavar=("PROCESSOR", "TRACE"),
                         help="Report Android scheduler and FrameTimeline summaries for the live Stack scan")
+    parser.add_argument("--sample-stack-host", nargs=2, metavar=("EMULATOR_PID", "ADB"),
+                        help="Sample only the test emulator's host vCPU scheduler counters")
+    parser.add_argument("--stack-host-stats", type=Path, help="Local scratch host scheduler samples for the trace")
     parser.add_argument("--direct-avc-low-cpu", action="store_true", help="Require all six P37 evidence hashes")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
@@ -2498,8 +2688,11 @@ def main():
     if args.verify_stack_stale_review:
         verify_stack_stale_review(args.directory)
         return
+    if args.sample_stack_host:
+        sample_stack_host(args.directory, *args.sample_stack_host)
+        return
     if args.verify_stack_trace:
-        verify_stack_trace(args.directory, *args.verify_stack_trace)
+        verify_stack_trace(args.directory, *args.verify_stack_trace, host_stats=args.stack_host_stats)
         return
     if args.verify_direct_avc_android:
         verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair",
