@@ -429,6 +429,9 @@ if [[ $direct_android != off ]]; then
       trace_guest=/data/misc/perfetto-traces/ga-stack-quick.pftrace
       "$adb" -s "$serial" shell -T perfetto --txt -c - -o "$trace_guest" --detach="$trace_key" <<'PERFETTO_CONFIG'
 duration_ms: 190000
+write_into_file: true
+file_write_period_ms: 200000
+max_file_size_bytes: 41943040
 buffers { size_kb: 32768 fill_policy: DISCARD }
 buffers { size_kb: 4096 fill_policy: DISCARD }
 data_sources {
