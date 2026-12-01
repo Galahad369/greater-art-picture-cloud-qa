@@ -2434,6 +2434,7 @@ import android.view.Window
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -2511,16 +2512,20 @@ class CloudDirectAvcStackTest {
         val arm = args.getString("gaStackJankArm")
         val scanArm = args.getString("gaStackScanArm")
         val surfaceArm = args.getString("gaStackSurfaceArm")
+        val staleArm = args.getString("gaStackStaleReview")
         val controls = args.getString("gaStackControls") == "true" || surfaceArm != null
         check(arm == null || arm in setOf("close", "apply"))
         check(scanArm == null || (arm == null && scanArm in setOf("decode", "replay")))
         check(surfaceArm == null || surfaceArm in setOf("detach", "hold"))
         check(!controls || (arm == null && scanArm == null))
+        check(staleArm == null || (arm == null && scanArm == null && !controls &&
+            staleArm in setOf("paths-only-source", "guarded-source", "guarded-primary")))
         val measureJank = arm != null || scanArm != null
         val settleMs = if (measureJank) 5_000L else 2_000L
         if (arm != null) Log.i(tag, "STACK_JANK_ARM arm=$arm pid=${Process.myPid()}")
         if (scanArm != null) Log.i(tag, "STACK_SCAN_ARM arm=$scanArm pid=${Process.myPid()}")
         if (surfaceArm != null) Log.i(tag, "STACK_SURFACE_ARM arm=$surfaceArm pid=${Process.myPid()}")
+        if (staleArm != null) Log.i(tag, "STACK_REVIEW_ARM arm=$staleArm pid=${Process.myPid()}")
         val replayFile = context.cacheDir.resolve("ga-direct-avc-scan-control-v1.bin")
         // Read in a fresh process before the activity and all timed windows.
         val replay = if (scanArm == "replay") loadReplay(replayFile) else emptyList()
@@ -2537,6 +2542,7 @@ class CloudDirectAvcStackTest {
         }
         try {
             CloudDirectStackProbe.holdStackScrollVideo = surfaceArm == "hold"
+            CloudDirectStackProbe.pathsOnlyReviewControl = staleArm == "paths-only-source"
             val specs = listOf("reference" to 72_000L, "shift-500ms" to 72_500L, "shift-250ms" to 72_250L,
                 "unrelated" to 72_000L, "shift-1000ms" to 73_000L, "shift-1500ms" to 73_500L)
             val files = specs.map { (name, ms) -> fixture("$name.mp4", ms) }
@@ -2731,6 +2737,14 @@ class CloudDirectAvcStackTest {
                     }
                     check(offsets() == original && playingAll())
                     val apply = compose.onNodeWithTag("STACK_ALIGNMENT_APPLY").assertTextContains("Apply timing (4)")
+                    if (staleArm != null) {
+                        Log.i(tag, "STACK_STALE_SCAN pid=${Process.myPid()} scannedMs=$scanMs tapToReviewMs=$reviewMs " +
+                            "source=1920x1080 voices=6 beforeUs=${original.us()} proposedUs=${proposed.us()} " +
+                            "packets=${reads.sumOf { it.packets }} outputs=${reads.sumOf { it.output }} " +
+                            "scored=${reads.sumOf { it.frames.size }} evidence=${hashes.joinToString(",")}")
+                        checkStaleReview(staleArm, player, stats, files, apply)
+                        return@use
+                    }
                     val action = if (arm == "close") compose.onNodeWithText("Close").assertIsDisplayed() else apply
                     val shouldApply = arm != "close"
                     val expectedOffsets = if (shouldApply) applied else original
@@ -2795,6 +2809,7 @@ class CloudDirectAvcStackTest {
             }
         } finally {
             CloudDirectStackProbe.holdStackScrollVideo = false
+            CloudDirectStackProbe.pathsOnlyReviewControl = false
             CloudDirectStackProbe.read = null
             onMain { StackAlignmentController.cancel(); StackPlayback.stop() }
             context.stopService(Intent(context, PlaybackService::class.java))
@@ -2808,6 +2823,112 @@ class CloudDirectAvcStackTest {
                 prefs.setFloatingWindowMode(previous.floatingWindowMode)
             }
         }
+    }
+
+    private fun checkStaleReview(
+        arm: String,
+        player: ExoPlayer,
+        stats: StackVideoStats,
+        files: List<MediaFile>,
+        apply: SemanticsNodeInteraction,
+    ) {
+        val pathsOnly = arm == "paths-only-source"
+        val replaceSource = arm != "guarded-primary"
+        val oldPrimary = files.first()
+        val rejected = files[3]
+        val pending = StackAlignmentController.state.value
+        val before = StackPlayback.state.value
+        val staleAction = requireNotNull(apply.assertIsDisplayed().fetchSemanticsNode()
+            .config[SemanticsActions.OnClick].action)
+        val changedPrimary = if (replaceSource) oldPrimary.copy(sourcePath = rejected.sourcePath) else files[1]
+        val newUri = Uri.parse(changedPrimary.sourcePath)
+        check(pending.proposal.size == 4 && pending.belongsTo(before))
+        check(onMain {
+            player.currentMediaItem?.mediaId == oldPrimary.path &&
+                player.currentMediaItem?.localConfiguration?.uri == Uri.parse(oldPrimary.sourcePath)
+        })
+        val changedAt = SystemClock.elapsedRealtime()
+        onMain {
+            if (replaceSource) {
+                // Restart through the real playback service with all IDs intact, but different bytes for the reference.
+                check(StackPlayback.start(listOf(changedPrimary) + files.drop(1)))
+                StackPlayback.setLoop(true)
+            } else {
+                // Deliver the real transport command while the modal is open, without a dismissal tap.
+                StackPlayback.setPrimary(changedPrimary.path)
+            }
+        }
+        fun readyAfterChange() = onMain {
+            val session = StackPlayback.state.value
+            session.runningTracks == 6 && session.slots.none { it.error != null } &&
+                session.primaryPath == changedPrimary.path && !session.synchronizing &&
+                player.isPlaying && player.currentMediaItem?.mediaId == changedPrimary.path &&
+                player.currentMediaItem?.localConfiguration?.uri == newUri &&
+                VideoSurfaceOwner.state.value.owner == "BACKGROUND" && VideoSurfaceOwner.state.value.firstFrame &&
+                stats.lastVideoMs.get() > changedAt
+        }
+        compose.waitUntil(timeoutMillis = 20_000) { readyAfterChange() }
+        if (replaceSource) {
+            onMain { StackPlayback.setOffsets(mapOf(rejected.path to 125L)) }
+            compose.waitUntil(timeoutMillis = 12_000) { readyAfterChange() }
+        }
+        val rebound = StackPlayback.state.value
+        val sameIds = rebound.slots.map { it.file.path } == before.slots.map { it.file.path }
+        val samePrimary = rebound.primaryPath == before.primaryPath
+        val changedDuration = rebound.slots.first { it.file.path == changedPrimary.path }.fileForAlignment().durationMs
+        val oldDuration = before.slots.first { it.file.path == oldPrimary.path }.fileForAlignment().durationMs
+        check(sameIds && samePrimary == replaceSource &&
+            rebound.slots.map { it.file } == (if (replaceSource) listOf(changedPrimary) + files.drop(1) else files))
+        if (replaceSource) check(changedDuration == oldDuration)
+        if (pathsOnly) {
+            apply.assertIsDisplayed()
+        } else {
+            apply.assertDoesNotExist()
+            compose.onNodeWithTag("STACK_ALIGNMENT_STATUS").assertDoesNotExist()
+            compose.onNodeWithText("Review offsets").assertDoesNotExist()
+        }
+        fun timings() = StackPlayback.state.value.slots.map {
+            (it.alignmentOffsetUs ?: it.offsetMs * 1_000.0) to it.alignmentScale
+        }
+        val beforeOldApply = timings()
+        check(beforeOldApply == listOf(0.0, 0.0, 0.0, 125_000.0, 0.0, 0.0).map { it to 1.0 })
+        val queued = StackAlignmentController.state.value.proposal
+        // The primary-change UI effect can discard the pending map before a queued click arrives.
+        check((queued == pending.proposal || !pathsOnly && queued.isEmpty()) && pending.belongsTo(rebound) == pathsOnly)
+        val (handled, writes, matchingWrite) = onMain {
+            val real = requireNotNull(StackPlayback.alignmentsCommand)
+            var count = 0
+            var exact = false
+            StackPlayback.alignmentsCommand = {
+                count++
+                exact = it == pending.proposal
+                real(it)
+            }
+            try {
+                // Challenge a UI click already queued before Compose removed the old sheet.
+                Triple(staleAction(), count, exact)
+            } finally {
+                StackPlayback.alignmentsCommand = real
+            }
+        }
+        val finished = StackAlignmentController.state.value
+        val newTimings = timings()
+        check(handled && finished.proposal.isEmpty() && finished.applied == pathsOnly)
+        if (pathsOnly) {
+            check(writes == 1 && matchingWrite &&
+                newTimings == listOf(0.0, 500_000.0, 250_000.0, 125_000.0, 1_000_000.0, 1_500_000.0).map { it to 1.0 })
+        } else {
+            check(writes == 0 && !matchingWrite && newTimings == beforeOldApply && finished.matched == null)
+        }
+        compose.onNodeWithTag("STACK_ALIGNMENT_APPLY").assertDoesNotExist()
+        compose.waitUntil(timeoutMillis = 15_000) { readyAfterChange() }
+        stats.snapshot() // Require the actual 1080p primary video to remain on the real background owner.
+        check(timings() == newTimings)
+        Log.i(tag, "STACK_STALE_ACTION sameIds=$sameIds samePrimary=$samePrimary replacedSource=$replaceSource " +
+            "visibleBeforeStaleClick=$pathsOnly pendingAtClick=${queued.size} consumed=true " +
+            "writes=$writes matchingWrite=$matchingWrite applied=${finished.applied} " +
+            "source=1920x1080 voices=6 beforeUs=${beforeOldApply.map { it.first }.us()} " +
+            "afterUs=${newTimings.map { it.first }.us()}")
     }
 
     private fun checkLiveControls(

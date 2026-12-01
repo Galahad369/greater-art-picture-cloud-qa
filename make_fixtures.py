@@ -1656,6 +1656,7 @@ internal object CloudDirectStackProbe {
     @Volatile var primary: androidx.media3.exoplayer.ExoPlayer? = null
     @Volatile var onFrame: (() -> Unit)? = null
     @Volatile var holdStackScrollVideo: Boolean = false
+    @Volatile var pathsOnlyReviewControl: Boolean = false
 }
 """
     service = require_replace(service, '        player.installVideoDiagnostics("PRIMARY")',
@@ -1768,8 +1769,14 @@ def prepare_direct_avc(scratch, android=False, stack=False):
             begin, end = f"/* GA_{label}_BEGIN\n", f"\nGA_{label}_END */"
             if kit.count(begin) != 1 or kit.count(end) != 1:
                 raise ValueError(f"Missing or duplicate Stack patch: {label}")
+            body = kit.split(begin, 1)[1].split(end, 1)[0]
+            if mode == "direct-avc-stack-review" and label == "REVIEW_PATCH":
+                anchor = "+        if (method != StackAlignmentMethod.PICTURE) return paths == session.slots.map { it.file.path }"
+                if body.count(anchor) != 1:
+                    raise ValueError("Paths-only control requires the exact picture ownership guard")
+                body = body.replace(anchor, anchor.replace(") return", " || CloudDirectStackProbe.pathsOnlyReviewControl) return"), 1)
             with path.open("x", encoding="utf-8") as output:
-                output.write(kit.split(begin, 1)[1].split(end, 1)[0] + "\n")
+                output.write(body + "\n")
         assets = project / "app/src/androidTest/assets/ga-cloud-picture"
         output = assets / "direct-stack"
         output.mkdir()
@@ -1880,6 +1887,55 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
 
 def verify_direct_stack(log):
     stack_ui_receipts(log.read_text(encoding="utf-8").splitlines())
+
+
+def verify_stack_stale_review(log):
+    blocks = log.read_text(encoding="utf-8").split("STACK_REVIEW_ARM ")
+    if len(blocks) != 4:
+        raise ValueError("Need the paths-only challenge and both guarded real Review cases")
+    seen = set()
+    for arm, block in zip(("paths-only-source", "guarded-source", "guarded-primary"), blocks[1:], strict=True):
+        marker, *lines = block.splitlines()
+
+        def read(label):
+            record, = [dict(part.split("=", 1) for part in line.split()[1:])
+                       for line in lines if line.startswith(label + " ")]
+            return record
+
+        proof = read("STACK_STALE_SCAN")
+        scan = read("STACK_AVC_SCAN")
+        video = read("STACK_AVC_VIDEO")
+        tested = read("STACK_STALE_ACTION")
+        pid = proof["pid"]
+        if marker != f"arm={arm} pid={pid}" or pid in seen:
+            raise ValueError("Stale Review cases require distinct app processes")
+        seen.add(pid)
+        if (any(proof.get(key) != value for key, value in {
+                "source": "1920x1080", "voices": "6", "beforeUs": "null,null,null,125000,null,null",
+                "proposedUs": "500000,250000,null,1000000,1500000",
+                "packets": "5004", "outputs": "5004", "scored": "4896", "evidence": ",".join(P38_STACK_HASHES),
+            }.items()) or not 0 < int(proof["scannedMs"]) <= int(proof["tapToReviewMs"]) <= 45_000 or
+                scan["scanMs"] != proof["scannedMs"] or scan["timeout"] != "false" or scan["failures"] != "-" or
+                scan["completed"] != "5" or video["scanPause"] != "0" or int(video["scanPosition"]) <= 0):
+            raise ValueError("No exact, live six-file Stack proposal before changing the session")
+        old_guard = arm == "paths-only-source"
+        source_changed_in_place = arm != "guarded-primary"
+        expected = {
+            "sameIds": "true", "samePrimary": str(source_changed_in_place).lower(),
+            "replacedSource": str(source_changed_in_place).lower(),
+            "visibleBeforeStaleClick": str(old_guard).lower(), "consumed": "true",
+            "writes": "1" if old_guard else "0", "matchingWrite": str(old_guard).lower(),
+            "applied": str(old_guard).lower(), "source": "1920x1080", "voices": "6",
+            "beforeUs": "0,0,0,125000,0,0",
+            "afterUs": "0,500000,250000,125000,1000000,1500000" if old_guard else "0,0,0,125000,0,0",
+        }
+        if (any(tested.get(key) != value for key, value in expected.items()) or
+                tested["pendingAtClick"] not in ({"4"} if old_guard else {"0", "4"})):
+            raise ValueError(f"Stale Review outcome did not meet the expected challenge for {arm}")
+        steady = all(steady_surface_playback(video, phase) for phase in ("idle", "scan"))
+        print(f"STACK_STALE_SCREEN arm={arm} reviewVisible={tested['visibleBeforeStaleClick']} "
+              f"staleWrites={tested['writes']} tapToReviewMs={proof['tapToReviewMs']} scanVideo={str(steady).lower()}")
+    print("STACK_STALE_REVIEW pathsOnlyUnsafe=true sourceGuarded=true primaryGuarded=true")
 
 
 def stack_ui_receipts(lines, action="apply"):
@@ -2238,6 +2294,7 @@ def main():
     parser.add_argument("--compare-stack-scan", action="store_true", help="Compare live picture acquisition with paced exact-frame replay")
     parser.add_argument("--verify-stack-controls", action="store_true", help="Verify actual scroll, Cancel, seek and fresh-scanning behavior")
     parser.add_argument("--compare-stack-scroll", action="store_true", help="Compare scroll with and without retaining Stack's owned surface")
+    parser.add_argument("--verify-stack-stale-review", action="store_true", help="Check that a real old Review cannot apply after the source or primary changes")
     parser.add_argument("--direct-avc-low-cpu", action="store_true", help="Require all six P37 evidence hashes")
     parser.add_argument("--prepare-platform-workers", action="store_true", help="Stage the disposable platform-worker test")
     parser.add_argument("--compare-platform-workers", type=int, choices=[1, 5], help="Qualify whole-scan worker evidence")
@@ -2292,6 +2349,9 @@ def main():
         return
     if args.compare_stack_scroll:
         compare_stack_scroll(args.directory)
+        return
+    if args.verify_stack_stale_review:
+        verify_stack_stale_review(args.directory)
         return
     if args.verify_direct_avc_android:
         verify_direct_avc_android(args.directory, baseline=args.verify_direct_avc_android == "pair",

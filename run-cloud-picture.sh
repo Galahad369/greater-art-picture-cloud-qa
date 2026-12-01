@@ -43,6 +43,7 @@ case "$mode" in
   direct-avc-stack-scan) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-controls) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-scroll) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  direct-avc-stack-review) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -409,6 +410,15 @@ if [[ $direct_android != off ]]; then
       run_stack stack-scroll-detach -e gaStackSurfaceArm detach
       run_stack stack-scroll-hold -e gaStackSurfaceArm hold
       stack_receipt=--compare-stack-scroll
+    elif [[ $mode == direct-avc-stack-review ]]; then
+      for review_arm in paths-only-source guarded-source guarded-primary; do
+        run_stack "stack-review-$review_arm" -e gaStackStaleReview "$review_arm"
+        "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' |
+          awk -v prefix="STACK_REVIEW_ARM arm=$review_arm pid=" 'index($0, prefix) == 1 { seen=1 } seen' |
+          tee -a "$scratch/direct-review.log"
+      done
+      python3 -B "$kit/make_fixtures.py" --verify-stack-stale-review "$scratch/direct-review.log"
+      exit 0
     else
       run_stack direct-avc-stack-ui
     fi

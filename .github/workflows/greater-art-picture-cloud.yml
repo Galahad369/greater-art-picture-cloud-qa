@@ -26,6 +26,7 @@ on:
           - direct-avc-stack-scan
           - direct-avc-stack-controls
           - direct-avc-stack-scroll
+          - direct-avc-stack-review
           - wider-reuse
           - wider-partial
           - wider-user-flow
