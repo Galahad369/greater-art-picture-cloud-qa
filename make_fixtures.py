@@ -2074,18 +2074,13 @@ WITH windows AS (
   WHERE p.pid = {pid} AND s.dur > 0
     AND ((t.tid = p.pid AND s.name GLOB 'Choreographer#doFrame*')
       OR (t.name = 'RenderThread' AND s.name GLOB 'DrawFrame*'))
-), state_parts AS (
-  SELECT f.phase, f.id, f.dur, f.role, t.state,
+), state_parts AS MATERIALIZED (
+  SELECT f.phase, f.id, f.dur, f.role, t.state, f.utid,
+    MAX(f.ts, t.ts) AS lo, MIN(f.ts + f.dur, t.ts + t.dur) AS hi,
     MIN(f.ts + f.dur, t.ts + t.dur) - MAX(f.ts, t.ts) AS overlap
   FROM frame_work f
   LEFT JOIN thread_state t ON t.utid = f.utid AND t.dur > 0
     AND t.ts < f.ts + f.dur AND t.ts + t.dur > f.ts
-), render_waits AS (
-  SELECT f.phase, MAX(f.ts, t.ts) AS lo, MIN(f.ts + f.dur, t.ts + t.dur) AS hi, f.utid
-  FROM frame_work f
-  JOIN thread_state t ON t.utid = f.utid AND t.dur > 0
-    AND t.ts < f.ts + f.dur AND t.ts + t.dur > f.ts
-  WHERE f.role = 'RenderThread' AND t.state IN ('R', 'R+')
 )
 SELECT 'window' AS kind, phase, '' AS label, 1 AS samples, dur AS v1, ts AS v2, 0 AS v3, 0 AS v4 FROM windows
 UNION ALL
@@ -2098,10 +2093,11 @@ SELECT 'work', phase, role, 1, dur,
   COALESCE(SUM(overlap), 0)
   FROM state_parts GROUP BY phase, id, dur, role
 UNION ALL
-SELECT 'ready', phase, '', 1, lo, hi, utid, 0 FROM render_waits
+SELECT 'ready', phase, '', 1, lo, hi, utid, 0
+  FROM state_parts WHERE role = 'RenderThread' AND state IN ('R', 'R+')
 UNION ALL
-SELECT 'scheduled', w.phase, CASE
-    WHEN s.utid = 0 OR t.is_idle = 1 OR t.tid = 0 THEN 'idle'
+SELECT 'thread_group', '', CASE
+    WHEN t.utid = 0 OR t.is_idle = 1 OR t.tid = 0 THEN 'idle'
     WHEN p.pid = {pid} AND t.name = 'RenderThread' THEN 'app-render'
     WHEN p.pid = {pid} AND t.tid = p.pid THEN 'app-ui'
     WHEN p.pid = {pid} AND t.name GLOB 'ExoPlayer*' THEN 'app-media'
@@ -2110,11 +2106,8 @@ SELECT 'scheduled', w.phase, CASE
     WHEN p.name GLOB '*surfaceflinger' OR p.name GLOB '*graphics.composer*' THEN 'guest-display'
     WHEN p.name GLOB 'media*' OR p.name GLOB '*media.c2*' THEN 'guest-media'
     ELSE 'other'
-  END, 1, MAX(w.ts, s.ts), MIN(w.ts + w.dur, s.ts + s.dur), s.cpu, s.utid
-  FROM windows w
-  JOIN sched_slice s ON s.dur > 0 AND s.ts < w.ts + w.dur AND s.ts + s.dur > w.ts
-  LEFT JOIN thread t USING (utid)
-  LEFT JOIN process p USING (upid)
+  END, 1, t.utid, 0, 0, 0
+  FROM thread t LEFT JOIN process p USING (upid)
 UNION ALL
 SELECT 'loss', '', name, value, 0, 0, 0, 0
   FROM stats s WHERE value > 0 AND (
@@ -2167,9 +2160,30 @@ def report_stack_trace(records, frame_windows):
     print("STACK_TRACE_SCREEN sameProcess=true scheduledSlices=true causalClaim=false")
 
 
-def report_stack_guest_waits(records):
+def stack_schedule_query(records):
+    windows = [(int(r["v2"]), int(r["v1"])) for r in records if r["kind"] == "window"]
+    lo, hi = min(start for start, _ in windows), max(start + duration for start, duration in windows)
+    # One timestamp-bounded scan of the busy scheduler table. Associate owners
+    # outside SQL; the multiway range join timed out on the full recording.
+    return f"""
+SELECT ts AS lo, ts + dur AS hi, cpu, utid
+  FROM sched_slice WHERE dur > 0 AND ts < {hi} AND ts + dur > {lo}
+"""
+
+
+def report_stack_guest_waits(records, schedule):
     phases = ("idle", "scan", "settled")
     core_ids = {0, 1, 2}  # The diagnostic guest is started with -cores 3.
+    groups = {int(r["v1"]): r["label"] for r in records if r["kind"] == "thread_group"}
+    by_core = {}
+    for r in schedule:
+        cpu, thread = int(r["cpu"]), int(r["utid"])
+        group = "idle" if thread == 0 else groups.get(thread, "other")
+        by_core.setdefault(cpu, []).append((int(r["lo"]), int(r["hi"]), group, thread))
+    for slices in by_core.values():
+        slices.sort()
+        if any(hi <= lo for lo, hi, _, _ in slices) or any(a[1] > b[0] for a, b in zip(slices, slices[1:])):
+            raise ValueError("Inconsistent guest CPU slices")
     qualified = 0
     for phase in phases:
         rows = [r for r in records if r["phase"] == phase]
@@ -2184,17 +2198,13 @@ def report_stack_guest_waits(records):
             print(f"STACK_GUEST_WAIT phase={phase} readyMs=0.00 qualified=true")
             qualified += 1
             continue
-        scheduled = [r for r in rows if r["kind"] == "scheduled"]
-        if {int(r["v3"]) for r in scheduled} != core_ids:
+        if set(by_core) != core_ids:
             print(f"STACK_GUEST_WAIT phase={phase} qualified=false why=missing_core")
             continue
         totals, busy_events = {}, {}
         coverage = []
         for cpu in sorted(core_ids):
-            slices = sorted((int(r["v1"]), int(r["v2"]), r["label"], int(r["v4"]))
-                            for r in scheduled if int(r["v3"]) == cpu)
-            if any(hi <= lo for lo, hi, _, _ in slices) or any(a[1] > b[0] for a, b in zip(slices, slices[1:])):
-                raise ValueError(f"Inconsistent guest CPU slices in {phase}")
+            slices = by_core[cpu]
             covered, i, j = 0, 0, 0
             while i < len(waits) and j < len(slices):
                 w_start, w_end, waiter = waits[i]
@@ -2325,18 +2335,27 @@ def verify_stack_trace(log, processor, trace, host_stats=None):
     lines = log.read_text(encoding="utf-8").splitlines()
     pid, _, _ = stack_ui_receipts(lines)
     windows, _ = stack_jank_windows(lines, "trace")
-    output = subprocess.check_output(
-        [str(processor), "query", "--format", "csv", str(trace), stack_trace_query(int(pid))],
-        encoding="utf-8", timeout=60,
-    )
-    records = list(csv.DictReader(output.splitlines()))
+    def query(stage, sql):
+        begin = time.monotonic()
+        try:
+            output = subprocess.check_output(
+                [str(processor), "query", "--format", "csv", str(trace), sql],
+                encoding="utf-8", timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"Trace query exceeded 60 seconds: {stage}") from None
+        rows = list(csv.DictReader(output.splitlines()))
+        print(f"STACK_TRACE_DB stage={stage} elapsedMs={(time.monotonic() - begin) * 1000:.1f} rows={len(rows)}")
+        return rows
+
+    records = query("frames", stack_trace_query(int(pid)))
     report_stack_trace(records, windows)
-    report_stack_guest_waits(records)
     if host_stats is not None:
         if host_stats.is_file():
             report_stack_host(json.loads(host_stats.read_text(encoding="utf-8")), records)
         else:
             print("STACK_HOST_SCREEN available=false why=sample_missing")
+    report_stack_guest_waits(records, query("schedule", stack_schedule_query(records)))
 
 
 def compare_stack_jank(log):
