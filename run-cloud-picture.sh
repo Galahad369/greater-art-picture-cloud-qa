@@ -35,7 +35,7 @@ case "$mode" in
   quick-stage-profile) fixture_options=(); worker_load=off ;;
   decoder-callbacks) fixture_options=(); worker_load=off; callback_route=local ;;
   decoder-platform-callbacks) fixture_options=(); worker_load=off; callback_route=platform ;;
-  direct-avc-host) fixture_options=(); worker_load=off ;;
+  direct-avc-host|direct-avc-cadence) fixture_options=(); worker_load=off ;;
   direct-avc-android) fixture_options=(); worker_load=off; direct_android=default ;;
   direct-avc-android-low-cpu) fixture_options=(); worker_load=off; direct_android=low-cpu ;;
   direct-avc-stack-ui) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
@@ -65,7 +65,7 @@ if (( free_kib < 6 * 1024 * 1024 )); then
   exit 4
 fi
 
-if [[ $mode == direct-avc-host ]]; then
+if [[ $mode == direct-avc-host || $mode == direct-avc-cadence ]]; then
   # A CPU feasibility check on the standard runner. No emulator or APK here.
   mem_kib=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
   printf 'DIRECT_AVC_HOST vcpus=%s memAvailableKiB=%s diskAvailableKiB=%s kvmUsed=false\n' "$(nproc)" "$mem_kib" "$free_kib"
@@ -78,6 +78,10 @@ if [[ $mode == direct-avc-host ]]; then
   scratch=$(mktemp -d "$RUNNER_TEMP/ga-direct-avc.XXXXXXXX")
   python3 -B "$kit/make_fixtures.py" --hd "$scratch/hd"
   python3 -B "$kit/make_fixtures.py" "$scratch/small"
+  if [[ $mode == direct-avc-cadence ]]; then
+    printf 'P52_KVM_PRESENT=%s (no emulator in this scorer test)\n' "$(test -c /dev/kvm && echo true || echo false)"
+    python3 -B "$kit/make_fixtures.py" --cadence-fixtures "$scratch/hd"
+  fi
   python3 -B "$kit/make_fixtures.py" --prepare-direct-avc "$scratch"
   export GA_DIRECT_AVC_SCRATCH="$scratch"
   read -r -a av_cflags <<< "$(pkg-config --cflags libavformat libavcodec libavutil)"

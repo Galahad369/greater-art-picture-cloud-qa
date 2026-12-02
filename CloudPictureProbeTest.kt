@@ -2334,6 +2334,30 @@ class CloudDirectAvcTest {
 }
 GA_DIRECT_AVC_JVM_END */
 
+/* GA_DIRECT_AVC_CADENCE_BEGIN
+    @Test fun mixedCadenceUsesOnlyDecodedPicturesAndTimestamps() {
+        val start = System.nanoTime()
+        val deadline = start + 45_000_000_000L
+        val windows = stackPictureWindows(72_000_000L, quick)
+        assertEquals(3, windows.size)
+        val reference = read("hd/cadence-0.mp4", windows, deadline)
+        val anchors = requireNotNull(prepareStackPictureReference(reference.frames) { checkDeadline(deadline) })
+        val plans = stackPictureCompanionWindows(windows, 72_000_000L, quick)
+        // Every companion uses the same windows; no expected delay or generator data enters scoring.
+        for (id in 1..5) {
+            val result = read("hd/cadence-$id.mp4", plans, deadline)
+            val match = estimateStackPictureOffset(anchors, result.frames, quick) { checkDeadline(deadline) }
+            println("CADENCE_SCORE id=$id offsetUs=${match?.offsetUs?.roundToLong()} " +
+                "packets=${result.packets} outputs=${result.output} raw=${result.raw} " +
+                "scored=${result.frames.size} hash=${selectedHash(plans, result.frames)}")
+        }
+        checkDeadline(deadline)
+        println("CADENCE_REFERENCE packets=${reference.packets} outputs=${reference.output} raw=${reference.raw} " +
+            "scored=${reference.frames.size} anchors=${anchors.totals.joinToString(",")} " +
+            "hash=${selectedHash(windows, reference.frames)} totalNs=${System.nanoTime() - start}")
+    }
+GA_DIRECT_AVC_CADENCE_END */
+
 /* GA_DIRECT_AVC_ANDROID_IMPORTS_BEGIN
 import android.os.Build
 import android.os.ParcelFileDescriptor

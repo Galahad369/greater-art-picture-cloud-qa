@@ -19,6 +19,7 @@ on:
           - decoder-callbacks
           - decoder-platform-callbacks
           - direct-avc-host
+          - direct-avc-cadence
           - direct-avc-android
           - direct-avc-android-low-cpu
           - direct-avc-stack-ui

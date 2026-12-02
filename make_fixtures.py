@@ -1,6 +1,8 @@
 """Make only generated H.264 pictures; this tool never reads local media."""
 import argparse
+from bisect import bisect_right
 import csv
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -78,6 +80,86 @@ def mean_pixel_difference(a, b):
     if not a or len(a) != len(b):
         raise ValueError("Mismatch in decoded picture spans")
     return sum(abs(x - y) for x, y in zip(a, b, strict=True)) / len(a)
+
+
+# Public synthetic scene clock, independent of frame rate. Only MP4 pixels and PTS reach Kotlin.
+CADENCE_HZ = 6000
+CADENCE_WINDOWS = ((8, 16), (32, 40), (56, 64))
+# id, frames per second, picture delay in clock ticks, scene seed, luma adjustment
+CADENCE_CASES = ((0, 24, 0, 7129, 0), (1, 24, 0, 7129, 3), (2, 30, 0, 7129, 0),
+                 (3, 30, 120, 7129, 0), (4, 30, -120, 7129, 0), (5, 30, 0, 9241, 0))
+CADENCE_LIMITS_US = ((-2000, 2000), (-2000, 2000), (12000, 28000), (-28000, -12000), None)
+
+
+def cadence_scenes(seed):
+    timing, image = random.Random(seed), random.Random(seed + 555)
+    cuts = [0]
+    while (tick := cuts[-1] + timing.randrange(900, 1950)) < (HD[2] - 1) * CADENCE_HZ:
+        cuts.append(tick)
+    return cuts, [bytes(image.randrange(40, 216) for _ in range(GRID)) for _ in cuts]
+
+
+def qualify_cadence_track(raw, stamps, cuts, scenes, step, delay):
+    # Recover transitions from decoded pixels, not from the clock used to generate the inputs.
+    if len(stamps) * GRID != len(raw) or list(stamps) != list(range(0, HD[2] * CADENCE_HZ, step)):
+        raise ValueError("Missing decoded pictures or noncanonical presentation timestamps")
+    detected = []
+    previous = raw[:GRID]
+    for index in range(1, len(stamps)):
+        current = raw[index * GRID:(index + 1) * GRID]
+        if mean_pixel_difference(current, previous) > 20:
+            detected.append(index)
+        previous = current
+    if len(detected) != len(cuts) - 1:
+        raise ValueError("Decoded scene sequence has missing or extra cuts")
+    brackets = []
+    for index, cut, scene in zip([0, *detected], cuts, scenes, strict=True):
+        if mean_pixel_difference(raw[index * GRID:(index + 1) * GRID], scene) > 12:
+            raise ValueError("Decoded scene has the wrong identity")
+        if index:
+            lo, hi = stamps[index - 1] - cut, stamps[index] - cut
+            if not lo < delay <= hi:
+                raise ValueError("Decoded presentation brackets contradict the injected delay")
+            brackets.append((cut, lo, hi))
+    bounds = []
+    for start, stop in CADENCE_WINDOWS:
+        region = [(lo, hi) for cut, lo, hi in brackets if start * CADENCE_HZ <= cut < stop * CADENCE_HZ]
+        if len(region) < 16:
+            raise ValueError("Too few independently observed cuts in a Quick region")
+        bounds.append((max(lo for lo, _ in region), min(hi for _, hi in region)))
+    return bounds
+
+
+def generate_cadence_fixtures(directory):
+    reference_bounds = None
+    for clip, fps, delay, seed, tint in CADENCE_CASES:
+        cuts, scenes = cadence_scenes(seed)
+        step = CADENCE_HZ // fps
+        pixels = [bytes(x + tint for x in scene) for scene in scenes]
+        count = HD[2] * fps
+        raw = b"".join(pixels[max(0, bisect_right(cuts, index * step - delay) - 1)] for index in range(count))
+        path = directory / f"cadence-{clip}.mp4"
+        encode(path, raw, HD, fps=fps)
+        decoded = decode_checked(path, count, HD, fps=fps)
+        pts = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-threads", "1", "-select_streams", "v:0", "-show_frames",
+            "-show_entries", "stream=time_base:frame=best_effort_timestamp", "-of", "json", str(path),
+        ], timeout=180))
+        time_unit = Fraction(pts["streams"][0]["time_base"]) * CADENCE_HZ
+        stamps = [int(frame["best_effort_timestamp"]) * time_unit for frame in pts["frames"]]
+        if any(stamp.denominator != 1 for stamp in stamps):
+            raise ValueError("Timestamp must be exact on the fixture clock")
+        bounds = qualify_cadence_track(decoded, [int(stamp) for stamp in stamps], cuts, scenes, step, delay)
+        if clip == 0:
+            reference_bounds = bounds
+        if clip == 5:
+            print(f"CADENCE_MEDIA id={clip} fps={fps} frames={count} unrelated=true cuts={len(cuts)-1}")
+            continue
+        relative = [(lo - rhi, hi - rlo) for (lo, hi), (rlo, rhi) in zip(bounds, reference_bounds, strict=True)]
+        if not all(delay - 60 <= lo <= delay <= hi <= delay + 60 for lo, hi in relative):
+            raise ValueError(f"Decoded scenes cannot distinguish the three timing classes: {relative}")
+        print(f"CADENCE_MEDIA id={clip} fps={fps} frames={count} cuts={len(cuts)-1} "
+              f"truthTicks={delay} intervalTicks={relative} ticksPerSecond={CADENCE_HZ}")
 
 
 def bench_rows(log):
@@ -1768,6 +1850,11 @@ def prepare_direct_avc(scratch, android=False, stack=False):
     tests = project / f"app/src/{tree}/java/com/local/listentomusic/playback"
     kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
     source = direct_avc_payload(kit, "JVM")
+    if not android and os.environ.get("GA_PROBE_MODE") == "direct-avc-cadence":
+        marker = "    private fun checkDeadline(deadline: Long)"
+        if source.count(marker) != 1:
+            raise ValueError("Cannot install the isolated cadence test in this reader revision")
+        source = source.replace(marker, direct_avc_payload(kit, "CADENCE") + "\n" + marker)
     if android:
         source = direct_avc_android_source(kit, source)
     if stack:
@@ -1824,11 +1911,45 @@ def prepare_direct_avc(scratch, android=False, stack=False):
 
 def verify_direct_avc(path):
     suite = ET.parse(path).getroot()
-    if (int(suite.get("tests", "0")) != 2 or int(suite.get("failures", "-1")) != 0 or
+    cadence = os.environ.get("GA_PROBE_MODE") == "direct-avc-cadence"
+    if (int(suite.get("tests", "0")) != (3 if cadence else 2) or int(suite.get("failures", "-1")) != 0 or
             int(suite.get("errors", "-1")) != 0 or int(suite.get("skipped", "-1")) != 0):
         raise ValueError("Direct decoder score or accuracy tests did not pass")
-    row = direct_avc_receipt(suite.findtext("system-out") or "")
+    output = suite.findtext("system-out") or ""
+    row = direct_avc_receipt(output)
     print(f"DIRECT_AVC_HOST_SCREEN androidHeadroom={str(int(row['totalNs']) <= 22_500_000_000).lower()}")
+    if cadence:
+        verify_cadence_scores(output)
+
+
+def verify_cadence_scores(output):
+    records = {}
+    for kind in ("CADENCE_REFERENCE", "CADENCE_SCORE"):
+        records[kind] = []
+        for line in output.splitlines():
+            if line.startswith(kind + " "):
+                print(line, flush=True)
+                records[kind].append(dict(item.split("=", 1) for item in line.split()[1:]))
+    reference, = records["CADENCE_REFERENCE"]
+    scores = records["CADENCE_SCORE"]
+    if [int(score["id"]) for score in scores] != [1, 2, 3, 4, 5]:
+        raise ValueError("Did not evaluate all five distinct companions")
+    for row, expected in zip([reference, *scores], (576, 864, 1080, 1080, 1080, 1080), strict=True):
+        if not (int(row["packets"]) == int(row["outputs"]) >= expected == int(row["raw"]) == int(row["scored"])
+                and re.fullmatch(r"[0-9a-f]{64}", row["hash"])):
+            raise ValueError("Lost source frames, samples or hash in cadence test")
+    regions = [int(number) for number in reference["anchors"].split(",")]
+    if len(regions) != 3 or min(regions) < 4 or not 0 < int(reference["totalNs"]) <= 45_000_000_000:
+        raise ValueError("Incomplete three-region evidence or expired Quick budget")
+    wrong = []
+    for row, limits in zip(scores, CADENCE_LIMITS_US, strict=True):
+        actual = None if row["offsetUs"] == "null" else int(row["offsetUs"])
+        ok = actual is None if limits is None else actual is not None and limits[0] <= actual <= limits[1]
+        if not ok:
+            wrong.append(f"id={row['id']} actual={actual} expected={limits}")
+    if wrong:
+        raise ValueError("Frozen cadence accuracy gates failed: " + "; ".join(wrong))
+    print("CADENCE_ACCURACY=PASS", flush=True)
 
 
 def direct_avc_receipt(output):
@@ -2716,6 +2837,7 @@ def main():
     parser.add_argument("--compare-quick-callbacks", type=int, choices=[1, 2], help="Compare same-frame callback delivery")
     parser.add_argument("--callback-codec", choices=["local", "platform"], default="local", help="Require the selected Android decoder route")
     parser.add_argument("--prepare-direct-avc", action="store_true", help="Stage the isolated direct AVC and unchanged-matcher probe")
+    parser.add_argument("--cadence-fixtures", action="store_true", help="Qualify independent 24/30 fps 1080p scene clocks")
     parser.add_argument("--verify-direct-avc", action="store_true", help="Verify the hosted native decode and matcher receipts")
     parser.add_argument("--prepare-direct-avc-android", action="store_true", help="Stage the synthetic hosted Android decoder probe")
     parser.add_argument("--verify-direct-avc-android", choices=["candidate", "pair"], help="Check Android Quick and native playback receipts")
@@ -2760,6 +2882,9 @@ def main():
         return
     if args.compare_quick_callbacks:
         compare_quick_callbacks(args.directory, args.compare_quick_callbacks, args.callback_codec)
+        return
+    if args.cadence_fixtures:
+        generate_cadence_fixtures(args.directory)
         return
     if args.prepare_direct_avc:
         prepare_direct_avc(args.directory)
