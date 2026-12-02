@@ -20,6 +20,7 @@ on:
           - decoder-platform-callbacks
           - direct-avc-host
           - direct-avc-cadence
+          - direct-avc-cut-bounds
           - direct-avc-android
           - direct-avc-android-low-cpu
           - direct-avc-stack-ui

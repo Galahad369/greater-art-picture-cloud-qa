@@ -89,6 +89,9 @@ CADENCE_WINDOWS = ((8, 16), (32, 40), (56, 64))
 CADENCE_CASES = ((0, 24, 0, 7129, 0), (1, 24, 0, 7129, 3), (2, 30, 0, 7129, 0),
                  (3, 30, 120, 7129, 0), (4, 30, -120, 7129, 0), (5, 30, 0, 9241, 0))
 CADENCE_LIMITS_US = ((-2000, 2000), (-2000, 2000), (12000, 28000), (-28000, -12000), None)
+HOLDOUT_CASES = ((0, 30, 0, 42347, 0), (1, 30, 0, 42347, -3), (2, 24, 0, 42347, 0),
+                 (3, 24, 144, 42347, 0), (4, 24, -108, 42347, 0), (5, 24, 0, 72419, 0))
+HOLDOUT_LIMITS_US = ((-2000, 2000), (-2000, 2000), (16000, 32000), (-26000, -10000), None)
 
 
 def cadence_scenes(seed):
@@ -130,15 +133,16 @@ def qualify_cadence_track(raw, stamps, cuts, scenes, step, delay):
     return bounds
 
 
-def generate_cadence_fixtures(directory):
+def generate_cadence_fixtures(directory, holdout=False):
     reference_bounds = None
-    for clip, fps, delay, seed, tint in CADENCE_CASES:
+    family = "holdout" if holdout else "cadence"
+    for clip, fps, delay, seed, tint in (HOLDOUT_CASES if holdout else CADENCE_CASES):
         cuts, scenes = cadence_scenes(seed)
         step = CADENCE_HZ // fps
         pixels = [bytes(x + tint for x in scene) for scene in scenes]
         count = HD[2] * fps
         raw = b"".join(pixels[max(0, bisect_right(cuts, index * step - delay) - 1)] for index in range(count))
-        path = directory / f"cadence-{clip}.mp4"
+        path = directory / f"{family}-{clip}.mp4"
         encode(path, raw, HD, fps=fps)
         decoded = decode_checked(path, count, HD, fps=fps)
         pts = json.loads(subprocess.check_output([
@@ -153,12 +157,12 @@ def generate_cadence_fixtures(directory):
         if clip == 0:
             reference_bounds = bounds
         if clip == 5:
-            print(f"CADENCE_MEDIA id={clip} fps={fps} frames={count} unrelated=true cuts={len(cuts)-1}")
+            print(f"CADENCE_MEDIA family={family} id={clip} fps={fps} frames={count} unrelated=true cuts={len(cuts)-1}")
             continue
         relative = [(lo - rhi, hi - rlo) for (lo, hi), (rlo, rhi) in zip(bounds, reference_bounds, strict=True)]
         if not all(delay - 60 <= lo <= delay <= hi <= delay + 60 for lo, hi in relative):
             raise ValueError(f"Decoded scenes cannot distinguish the three timing classes: {relative}")
-        print(f"CADENCE_MEDIA id={clip} fps={fps} frames={count} cuts={len(cuts)-1} "
+        print(f"CADENCE_MEDIA family={family} id={clip} fps={fps} frames={count} cuts={len(cuts)-1} "
               f"truthTicks={delay} intervalTicks={relative} ticksPerSecond={CADENCE_HZ}")
 
 
@@ -1850,11 +1854,13 @@ def prepare_direct_avc(scratch, android=False, stack=False):
     tests = project / f"app/src/{tree}/java/com/local/listentomusic/playback"
     kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
     source = direct_avc_payload(kit, "JVM")
-    if not android and os.environ.get("GA_PROBE_MODE") == "direct-avc-cadence":
+    mode = os.environ.get("GA_PROBE_MODE")
+    if not android and mode in ("direct-avc-cadence", "direct-avc-cut-bounds"):
         marker = "    private fun checkDeadline(deadline: Long)"
         if source.count(marker) != 1:
             raise ValueError("Cannot install the isolated cadence test in this reader revision")
-        source = source.replace(marker, direct_avc_payload(kit, "CADENCE") + "\n" + marker)
+        label = "CADENCE" if mode == "direct-avc-cadence" else "CUT_BOUNDS"
+        source = source.replace(marker, direct_avc_payload(kit, label) + "\n" + marker)
     if android:
         source = direct_avc_android_source(kit, source)
     if stack:
@@ -1911,15 +1917,20 @@ def prepare_direct_avc(scratch, android=False, stack=False):
 
 def verify_direct_avc(path):
     suite = ET.parse(path).getroot()
-    cadence = os.environ.get("GA_PROBE_MODE") == "direct-avc-cadence"
-    if (int(suite.get("tests", "0")) != (3 if cadence else 2) or int(suite.get("failures", "-1")) != 0 or
+    mode = os.environ.get("GA_PROBE_MODE")
+    extended = mode in ("direct-avc-cadence", "direct-avc-cut-bounds")
+    if (int(suite.get("tests", "0")) != (3 if extended else 2) or int(suite.get("failures", "-1")) != 0 or
             int(suite.get("errors", "-1")) != 0 or int(suite.get("skipped", "-1")) != 0):
         raise ValueError("Direct decoder score or accuracy tests did not pass")
     output = suite.findtext("system-out") or ""
     row = direct_avc_receipt(output)
     print(f"DIRECT_AVC_HOST_SCREEN androidHeadroom={str(int(row['totalNs']) <= 22_500_000_000).lower()}")
-    if cadence:
+    if mode == "direct-avc-cadence":
         verify_cadence_scores(output)
+    if mode == "direct-avc-cut-bounds":
+        if tuple(row["evidence"].split(",")) != P38_STACK_HASHES:
+            raise ValueError("Earlier six-clip evidence changed")
+        verify_cut_bounds(output)
 
 
 def verify_cadence_scores(output):
@@ -1950,6 +1961,70 @@ def verify_cadence_scores(output):
     if wrong:
         raise ValueError("Frozen cadence accuracy gates failed: " + "; ".join(wrong))
     print("CADENCE_ACCURACY=PASS", flush=True)
+
+
+P52_HASHES = (
+    "3ff8a47c6087c375d02ab0b00c532e235d3bf21b432fc277133d6be15804ebd4",
+    "bdc160fdf51e7b4807ccae0692c0572375e0dd3f6367fe77f235305aa8076670",
+    "14d82a111241308407d02f14754155f03c915541c0a481b3c173f8774559062b",
+    "3769d23730b017cfd2a67681e0123f71d17a6e2d139e1cb66c699d617b77638a",
+    "a6a8e95ba822b1819c2f969fbec2d5139cad3b3b68b7e325653369a1c7d01c8f",
+    "1cc4d967749bbd825428f1b12b45a31bc636f784f6cea11a3548ece2457f1da7",
+)
+
+
+def verify_cut_bounds(output):
+    records = {}
+    for line in output.splitlines():
+        if line.startswith(("CUT_REFERENCE ", "CUT_SCORE ")):
+            print(line, flush=True)
+            row = dict(token.split("=", 1) for token in line.split()[1:])
+            key = (row["family"], int(row["id"]) if line.startswith("CUT_SCORE ") else 0)
+            if key in records:
+                raise ValueError("Duplicate cut-bound receipt")
+            records[key] = row
+    if set(records) != {(f, i) for f in ("cadence", "holdout") for i in range(6)} or (
+            output.splitlines().count("CUT_CHALLENGES=PASS") != 1):
+        raise ValueError("Missing data or a falsification check")
+    wrong = []
+    for family, cases, limits in (("cadence", CADENCE_CASES, CADENCE_LIMITS_US),
+                                 ("holdout", HOLDOUT_CASES, HOLDOUT_LIMITS_US)):
+        for i, fps, delay, _, _ in cases:
+            row = records[family, i]
+            expected = fps * (24 if i == 0 else 36)
+            if not (int(row["packets"]) == int(row["outputs"]) >= expected == int(row["raw"]) == int(row["scored"])
+                    and re.fullmatch(r"[0-9a-f]{64}", row["hash"])):
+                raise ValueError("Lost decoded evidence")
+            if family == "cadence" and row["hash"] != P52_HASHES[i]:
+                raise ValueError("Did not score the same pictures and timestamps as the recorded failure")
+            if i == 0:
+                if not 0 < int(row["totalNs"]) <= 45_000_000_000:
+                    raise ValueError("Six-clip Quick expired")
+                continue
+            coarse = None if row["original"] == "null" else int(row["original"])
+            actual = None if row["offsetUs"] == "null" else int(row["offsetUs"])
+            if family == "cadence" and coarse != (0, 4500, 29500, -12500, None)[i-1]:
+                raise ValueError("Did not reproduce the unchanged matcher")
+            if i == 5:
+                ok = coarse is None and actual is None and row["status"] == "original-rejection"
+            else:
+                a, b = limits[i-1]
+                ok = coarse is not None and actual is not None and a <= actual <= b
+                if i == 1:
+                    ok = ok and coarse == actual and row["status"] == "original-cadence"
+                elif row["status"] == "bounded" and actual is not None:
+                    low, high = int(row["low"]), int(row["high"])
+                    counts = [int(v) for v in row["cuts"].split(",")]
+                    ok = (ok and len(counts) == 3 and min(counts) >= 6 and
+                          low * CADENCE_HZ < delay * 1_000_000 < high * CADENCE_HZ and
+                          actual == int((low + high) / 2))
+                else:
+                    ok = False
+            if not ok:
+                wrong.append(f"{family}-{i} original={coarse} refined={actual} status={row['status']}")
+    if wrong:
+        raise ValueError("Frozen cut-bound gates failed: " + "; ".join(wrong))
+    print("CUT_BOUNDS_ACCURACY=PASS (host synthetic only)", flush=True)
 
 
 def direct_avc_receipt(output):
@@ -2838,6 +2913,7 @@ def main():
     parser.add_argument("--callback-codec", choices=["local", "platform"], default="local", help="Require the selected Android decoder route")
     parser.add_argument("--prepare-direct-avc", action="store_true", help="Stage the isolated direct AVC and unchanged-matcher probe")
     parser.add_argument("--cadence-fixtures", action="store_true", help="Qualify independent 24/30 fps 1080p scene clocks")
+    parser.add_argument("--cut-holdout", action="store_true", help="Qualify independent 30/24 fps reversed-cadence source clips")
     parser.add_argument("--verify-direct-avc", action="store_true", help="Verify the hosted native decode and matcher receipts")
     parser.add_argument("--prepare-direct-avc-android", action="store_true", help="Stage the synthetic hosted Android decoder probe")
     parser.add_argument("--verify-direct-avc-android", choices=["candidate", "pair"], help="Check Android Quick and native playback receipts")
@@ -2883,8 +2959,8 @@ def main():
     if args.compare_quick_callbacks:
         compare_quick_callbacks(args.directory, args.compare_quick_callbacks, args.callback_codec)
         return
-    if args.cadence_fixtures:
-        generate_cadence_fixtures(args.directory)
+    if args.cadence_fixtures or args.cut_holdout:
+        generate_cadence_fixtures(args.directory, holdout=args.cut_holdout)
         return
     if args.prepare_direct_avc:
         prepare_direct_avc(args.directory)

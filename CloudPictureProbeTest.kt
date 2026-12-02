@@ -2358,6 +2358,96 @@ GA_DIRECT_AVC_JVM_END */
     }
 GA_DIRECT_AVC_CADENCE_END */
 
+/* GA_DIRECT_AVC_CUT_BOUNDS_BEGIN
+    private data class CutEstimate(val us: Long?, val status: String, val counts: IntArray = IntArray(3),
+                                   val low: Long? = null, val high: Long? = null)
+
+    private fun cutBounds(primary: List<StackPictureFrame>, other: List<StackPictureFrame>,
+                          windows: List<StackPictureWindow>, initial: Long?, deadline: Long): CutEstimate {
+        if (initial == null) return CutEstimate(null, "original-rejection")
+        fun period(frames: List<StackPictureFrame>): Long {
+            val steps = frames.zipWithNext { a, b -> b.timeUs - a.timeUs }.filter { it in 1..125_000 }.sorted()
+            return steps[steps.size / 2]
+        }
+        val rp = period(primary)
+        val cp = period(other)
+        if (kotlin.math.abs(rp - cp) <= 2_000) return CutEstimate(initial, "original-cadence")
+        fun similarity(a: StackPictureFrame, b: StackPictureFrame): Float {
+            var dot = 0f
+            for (i in a.pixels.indices) dot += a.pixels[i] * b.pixels[i]
+            return dot
+        }
+        // An abrupt, persistent picture change: two stable images on each side, no seek gaps or fades.
+        fun cuts(frames: List<StackPictureFrame>, step: Long) = (2 until frames.size - 1).filter { i ->
+            (i - 1..i + 1).all { j -> frames[j].timeUs - frames[j - 1].timeUs in step / 2..step * 3 / 2 } &&
+                similarity(frames[i-1], frames[i]) < .50f &&
+                similarity(frames[i-2], frames[i-1]) >= .98f && similarity(frames[i], frames[i+1]) >= .98f
+        }
+        val targets = cuts(other, cp)
+        val used = HashSet<Int>()
+        val counts = IntArray(windows.size)
+        var low = Long.MIN_VALUE
+        var high = Long.MAX_VALUE
+        for (i in cuts(primary, rp)) {
+            checkDeadline(deadline)
+            val region = windows.indexOfFirst { primary[i-1].timeUs >= it.startUs && primary[i].timeUs < it.endUs }
+            if (region < 0) continue
+            val matches = targets.filter { j ->
+                kotlin.math.abs(other[j].timeUs - primary[i].timeUs - initial) <= 2 * maxOf(rp, cp) &&
+                    similarity(primary[i-1], other[j-1]) >= .94f && similarity(primary[i], other[j]) >= .94f
+            }
+            if (matches.isEmpty()) continue
+            if (matches.size != 1 || !used.add(matches.single())) return CutEstimate(null, "ambiguous", counts)
+            val j = matches.single()
+            // Each event happened strictly after the old PTS and no later than the new PTS.
+            low = maxOf(low, other[j-1].timeUs - primary[i].timeUs)
+            high = minOf(high, other[j].timeUs - primary[i-1].timeUs)
+            counts[region]++
+        }
+        if (counts.any { it < 6 }) return CutEstimate(null, "unsupported", counts)
+        if (low >= high) return CutEstimate(null, "conflict", counts, low, high)
+        if (high - low > minOf(rp, cp)) return CutEstimate(null, "too-wide", counts, low, high)
+        return CutEstimate((low + high) / 2, "bounded", counts, low, high)
+    }
+
+    @Test fun independentCutIntervalsRefineOnlyAcceptedPictures() {
+        val windows = stackPictureWindows(72_000_000L, quick)
+        val plans = stackPictureCompanionWindows(windows, 72_000_000L, quick)
+        for (family in listOf("cadence", "holdout")) {
+            val start = System.nanoTime()
+            val deadline = start + 45_000_000_000L
+            val ref = read("hd/$family-0.mp4", windows, deadline)
+            val anchors = requireNotNull(prepareStackPictureReference(ref.frames) { checkDeadline(deadline) })
+            val refHash = selectedHash(windows, ref.frames)
+            for (id in 1..5) {
+                val read = read("hd/$family-$id.mp4", plans, deadline)
+                val coarse = estimateStackPictureOffset(anchors, read.frames, quick) { checkDeadline(deadline) }
+                    ?.offsetUs?.roundToLong()
+                val before = System.nanoTime()
+                val fit = cutBounds(ref.frames, read.frames, windows, coarse, deadline)
+                val fitNs = System.nanoTime() - before
+                println("CUT_SCORE family=$family id=$id original=$coarse offsetUs=${fit.us} status=${fit.status} " +
+                    "low=${fit.low} high=${fit.high} cuts=${fit.counts.joinToString(",")} fitNs=$fitNs " +
+                    "packets=${read.packets} outputs=${read.output} raw=${read.raw} scored=${read.frames.size} " +
+                    "hash=${selectedHash(plans, read.frames)}")
+                if (family == "cadence" && id == 2) {
+                    val middle = plans[1]
+                    val changed = read.frames.map { frame -> if (frame.timeUs in middle.startUs until middle.endUs)
+                        frame.copy(timeUs = frame.timeUs + 55_000L) else frame }
+                    val absent = read.frames.filterNot { it.timeUs in middle.startUs until middle.endUs }
+                    assertEquals("conflict", cutBounds(ref.frames, changed, windows, 0L, deadline).status)
+                    assertEquals("unsupported", cutBounds(ref.frames, absent, windows, 0L, deadline).status)
+                    assertEquals("original-rejection", cutBounds(ref.frames, read.frames, windows, null, deadline).status)
+                    println("CUT_CHALLENGES=PASS")
+                }
+            }
+            checkDeadline(deadline)
+            println("CUT_REFERENCE family=$family packets=${ref.packets} outputs=${ref.output} raw=${ref.raw} " +
+                "scored=${ref.frames.size} hash=$refHash totalNs=${System.nanoTime()-start}")
+        }
+    }
+GA_DIRECT_AVC_CUT_BOUNDS_END */
+
 /* GA_DIRECT_AVC_ANDROID_IMPORTS_BEGIN
 import android.os.Build
 import android.os.ParcelFileDescriptor
