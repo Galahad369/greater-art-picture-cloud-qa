@@ -2475,6 +2475,131 @@ GA_DIRECT_AVC_CUT_BOUNDS_END */
     }
 GA_DIRECT_AVC_EDIT_MIX_END */
 
+/* GA_DIRECT_AVC_SOFT_MATCH_BEGIN
+    private data class Ramp(val old: StackPictureFrame, val new: StackPictureFrame, val times: DoubleArray)
+    private data class SoftFit(val us: Long?, val reason: String, val counts: IntArray = IntArray(3),
+                               val holdError: Long = -1L)
+
+    private fun softFit(primary: List<StackPictureFrame>, other: List<StackPictureFrame>,
+                        windows: List<StackPictureWindow>, original: Long?, hard: CutEstimate, deadline: Long): SoftFit {
+        if (original == null) return SoftFit(null, "hard-original-rejection")
+        if (hard.status != "unsupported" || hard.counts.any { it != 0 })
+            return SoftFit(hard.us, "hard-" + hard.status)
+        fun dot(a: StackPictureFrame, b: StackPictureFrame): Double {
+            var total = 0.0
+            for (i in a.pixels.indices) total += a.pixels[i] * b.pixels[i]
+            return total
+        }
+        fun middle(values: List<Double>): Double {
+            val s = values.sorted()
+            return (s[(s.size-1)/2] + s[s.size/2]) / 2
+        }
+        fun cadence(frames: List<StackPictureFrame>): Long? {
+            val intervals = frames.zipWithNext { a,b -> b.timeUs-a.timeUs }.filter { it in 1..125_000 }.sorted()
+            return intervals.getOrNull(intervals.size/2)
+        }
+        fun ramps(frames: List<StackPictureFrame>, step: Long): List<Ramp> {
+            fun ramp(left: Int, right: Int): Ramp? {
+                if (left < 0 || right > frames.lastIndex || frames[right].timeUs-frames[left].timeUs !in 120_000..850_000 ||
+                    (left+1..right).any { frames[it].timeUs-frames[it-1].timeUs !in step/2..step*3/2 }) return null
+                val a = frames[left]
+                val b = frames[right]
+                val span = 1.0-dot(a,b)
+                if (span < .45 || dot(a,frames[left+1]) < .985 || dot(b,frames[right-1]) < .985) return null
+                val p = (left..right).map { .5 + .5*(dot(frames[it],b)-dot(frames[it],a))/span }
+                if (p.count { it in .06.. .94 } < 3 || p.zipWithNext().any { (x,y) -> y-x !in -.025.. .53 }) return null
+                val times = DoubleArray(3)
+                for (q in times.indices) {
+                    val v = .25*(q+1)
+                    val j = (1 until p.size).singleOrNull { p[it-1] < v && p[it] >= v } ?: return null
+                    val t = frames[left+j-1].timeUs
+                    times[q] = t+(frames[left+j].timeUs-t)*(v-p[j-1])/(p[j]-p[j-1])
+                }
+                return Ramp(a,b,times)
+            }
+            val result = ArrayList<Ramp>()
+            var last = -1
+            for (i in 1 until frames.size) {
+                if (i % 32 == 0) checkDeadline(deadline)
+                if (frames[i].timeUs-frames[i-1].timeUs !in step/2..step*3/2) { last = -1; continue }
+                if (dot(frames[i],frames[i-1]) < .997) continue
+                if (last >= 1 && i-last >= 4) ramp(last-2, i+2)?.let(result::add)
+                last = i
+            }
+            return result
+        }
+        val matched = List(windows.size) { ArrayList<Double>() }
+        val counts = IntArray(windows.size)
+        val rp = cadence(primary) ?: return SoftFit(null,"soft-unsupported",counts)
+        val cp = cadence(other) ?: return SoftFit(null,"soft-unsupported",counts)
+        val candidates = ramps(other, cp)
+        val used = HashSet<Long>()
+        for (a in ramps(primary, rp)) {
+            checkDeadline(deadline)
+            val region = windows.indexOfFirst { a.old.timeUs >= it.startUs && a.new.timeUs < it.endUs }
+            if (region < 0) continue
+            // Check all visually plausible copies within Quick, not just those near the coarse answer.
+            val matches = candidates.filter { kotlin.math.abs(it.times[1]-a.times[1]) <= quick.maxShiftUs &&
+                dot(a.old,it.old) >= .94 && dot(a.new,it.new) >= .94 }
+            if (matches.isEmpty()) continue
+            if (matches.size != 1 || !used.add(matches.single().old.timeUs)) return SoftFit(null,"soft-ambiguous",counts)
+            val b = matches.single()
+            val shifts = a.times.indices.map { b.times[it]-a.times[it] }
+            if (shifts.max()-shifts.min() > 8_000) return SoftFit(null,"soft-shape-conflict",counts)
+            val center = middle(shifts)
+            if (kotlin.math.abs(center-original) > 2 * maxOf(rp,cp)) return SoftFit(null,"soft-time-conflict",counts)
+            matched[region].add(center)
+            counts[region]++
+        }
+        if (counts.any { it < 6 }) return SoftFit(null,"soft-unsupported",counts)
+        val estimate = middle(matched.map { events -> middle(events.filterIndexed { i,_ -> i % 2 == 0 }) })
+        val hold = matched.maxOf { events -> events.filterIndexed { i,_ -> i % 2 == 1 }.maxOf { kotlin.math.abs(it-estimate) } }
+        if (matched.any { events -> events.any { kotlin.math.abs(it-estimate) > 6_000 } } ||
+            kotlin.math.abs(estimate) > quick.maxShiftUs) return SoftFit(null,"soft-inconsistent",counts,hold.roundToLong())
+        return SoftFit(estimate.roundToLong(),"gradual",counts,hold.roundToLong())
+    }
+
+    @Test fun gradualWitnessesUseOnlyDecodedPicturesAndHoldOutAlternateEvents() {
+        val windows = stackPictureWindows(72_000_000L, quick)
+        val plans = stackPictureCompanionWindows(windows, 72_000_000L, quick)
+        for ((group, size) in listOf(6, 2, 2, 6).withIndex()) {
+            val start = System.nanoTime()
+            val deadline = start + 45_000_000_000L
+            val ref = read("hd/editmix-$group-0.mp4", windows, deadline)
+            val anchors = prepareStackPictureReference(ref.frames) { checkDeadline(deadline) }
+            for (id in 1 until size) {
+                val other = read("hd/editmix-$group-$id.mp4", plans, deadline)
+                val coarse = anchors?.let { estimateStackPictureOffset(it, other.frames, quick) { checkDeadline(deadline) } }
+                    ?.offsetUs?.roundToLong()
+                val hard = cutBounds(ref.frames, other.frames, windows, coarse, deadline)
+                val t = System.nanoTime()
+                val fit = softFit(ref.frames, other.frames, windows, coarse, hard, deadline)
+                println("SOFT_SCORE group=$group id=$id original=$coarse hard=${hard.us} hardStatus=${hard.status} " +
+                    "us=${fit.us} reason=${fit.reason} events=${fit.counts.joinToString(",")} holdError=${fit.holdError} " +
+                    "fitNs=${System.nanoTime()-t} packets=${other.packets} outputs=${other.output} raw=${other.raw} " +
+                    "scored=${other.frames.size} hash=${selectedHash(plans, other.frames)}")
+                fun challenge(label: String, source: List<StackPictureFrame>, seed: Long?, prior: CutEstimate) {
+                    val check = softFit(ref.frames, source, windows, seed, prior, deadline)
+                    println("SOFT_GUARD label=$label us=${check.us} reason=${check.reason}")
+                }
+                if (group == 2) {
+                    val absent = other.frames.filterNot { it.timeUs in plans[1].startUs until plans[1].endUs }
+                    challenge("missing-region", absent, coarse, hard)
+                    challenge("declined-coarse", other.frames, null, CutEstimate(null,"original-rejection"))
+                    challenge("declined-hard", other.frames, coarse, CutEstimate(null,"conflict"))
+                }
+                if (group == 3 && (id == 4 || id == 5)) {
+                    // Counterfactual: if a bad coarse hypothesis passed, could the new step still reject it?
+                    challenge(if (id == 4) "same-midpoint" else "changed-region", other.frames, 20_000L, CutEstimate(null,"unsupported"))
+                }
+            }
+            checkDeadline(deadline)
+            println("SOFT_REFERENCE group=$group packets=${ref.packets} outputs=${ref.output} raw=${ref.raw} " +
+                "scored=${ref.frames.size} hash=${selectedHash(windows, ref.frames)} totalNs=${System.nanoTime()-start}")
+        }
+    }
+GA_DIRECT_AVC_SOFT_MATCH_END */
+
 /* GA_DIRECT_AVC_ANDROID_IMPORTS_BEGIN
 import android.os.Build
 import android.os.ParcelFileDescriptor

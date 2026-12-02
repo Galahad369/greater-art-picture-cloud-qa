@@ -166,18 +166,20 @@ def generate_cadence_fixtures(directory, holdout=False):
               f"truthTicks={delay} intervalTicks={relative} ticksPerSecond={CADENCE_HZ}")
 
 
-def generate_edit_mix(directory):
+def generate_edit_mix(directory, holdout=False):
     # Truth stays on the fixture side. Production receives only MP4 pictures and timestamps.
-    for family, size in enumerate((6, 2, 2)):
+    for family, size in (((3, 6),) if holdout else enumerate((6, 2, 2))):
         for clip in range(size):
-            fps = 24 if clip == 0 else 30
+            fps = (30 if clip == 0 else 24) if holdout else (24 if clip == 0 else 30)
             step = CADENCE_HZ // fps
-            rng = random.Random((93983, 37489, 17041)[family] + (50000 if clip == 5 else 0))
+            unrelated = family == 0 and clip == 5
+            rng = random.Random((93983, 37489, 17041, 61303)[family] + (50000 if unrelated else 0))
             if family == 1:
                 cuts = [0, 1200, 2700, 4200]  # Repeat every second, not just in one scoring window.
             else:
                 cuts = [0]
-                while (tick := cuts[-1] + rng.randrange(2550, 3510)) < HD[2] * CADENCE_HZ:
+                spacing = (4020, 5120) if holdout else (2550, 3510)
+                while (tick := cuts[-1] + rng.randrange(*spacing)) < HD[2] * CADENCE_HZ:
                     cuts.append(tick)
             scenes = [bytes(rng.randrange(40, 216) for _ in range(GRID)) for _ in cuts]
             if family == 0:
@@ -186,6 +188,12 @@ def generate_edit_mix(directory):
             fades = [1440 if i and (family == 2 or family == 0 and i % 3 == 0) else 0 for i in range(len(cuts))]
             shifts = ((0, 0, 0), (120, 120, 120), (-120, -120, -120), (120, 2700, -1800),
                       (24000, 24000, 24000), (0, 0, 0))[clip]
+            if holdout:
+                shifts = ((0, 0, 0), (0, 0, 0), (144, 144, 144), (-108, -108, -108),
+                          (120, 120, 120), (144, 900, -780))[clip]
+                span = 2880 if clip == 4 else 1920
+                fades = [0] + [span] * (len(cuts) - 1)
+                cuts = [0] + [t - (span-1920)//2 for t in cuts[1:]]
             overlay = family == 0 and clip in (1, 2)
             frames = []
             for pts in range(0, HD[2] * CADENCE_HZ, step):
@@ -196,7 +204,9 @@ def generate_edit_mix(directory):
                 elapsed = tick - cuts[i]
                 image = scenes[i]
                 if fades[i] and 0 <= elapsed < fades[i]:
-                    image = bytes((a * (fades[i] - elapsed) + b * elapsed + fades[i] // 2) // fades[i]
+                    w, total = ((elapsed**2 * (3*fades[i] - 2*elapsed), fades[i]**3)
+                                if holdout else (elapsed, fades[i]))
+                    image = bytes((a * (total - w) + b * w + total // 2) // total
                                   for a, b in zip(scenes[i-1], image, strict=True))
                 if overlay:
                     image = bytearray(image)
@@ -222,6 +232,8 @@ def generate_edit_mix(directory):
                 raise ValueError("Encoded pictures differ from the intended edits")
             if clip == 0:
                 primary, primary_cuts, primary_fades = decoded, cuts, fades
+                primary_step = step
+                primary_widths = []
             if family == 1:
                 repeat_error = max(mean_pixel_difference(a, b) for a, b in zip(decoded[:-fps], decoded[fps:], strict=True))
                 motion = median(mean_pixel_difference(a, b) for a, b in zip(decoded, decoded[fps // 2:]))
@@ -248,12 +260,12 @@ def generate_edit_mix(directory):
                     for j in range(len(primary_cuts)-1):
                         plateau = (primary_cuts[j] + primary_fades[j] + primary_cuts[j+1]) // 2
                         if start * CADENCE_HZ <= plateau < stop * CADENCE_HZ:
-                            a = primary[round(plateau / (CADENCE_HZ // 24))][:13*SIDE]
+                            a = primary[round(plateau / primary_step)][:13*SIDE]
                             b = decoded[round((plateau + shifts[region]) / step)][:13*SIDE]
                             distances.append(mean_pixel_difference(a, b))
-                    if len(distances) < 8 or (median(distances) < 25 if clip == 5 else max(distances) > 6):
+                    if len(distances) < 8 or (median(distances) < 25 if unrelated else max(distances) > 6):
                         raise ValueError("Cross-file scene identities contradict this edit")
-                offsets = []
+                offsets, widths = [], []
                 for cut, duration in zip(cuts, fades, strict=True):
                     if not duration or not start * CADENCE_HZ <= cut < stop * CADENCE_HZ:
                         continue
@@ -267,16 +279,29 @@ def generate_edit_mix(directory):
                         raise ValueError("Dissolve endpoints are indistinguishable")
                     level = [sum((b-a)*d for a, b, d in zip(old, decoded[j][:13*SIDE], delta, strict=True)) / norm
                              for j in range(first, last+1)]
-                    edges = [j for j in range(1, len(level)) if level[j-1] < .5 <= level[j]]
-                    if len(edges) != 1:
-                        raise ValueError("No unique midpoint in the independently decoded transition")
-                    j, = edges
-                    fraction = (.5-level[j-1]) / (level[j]-level[j-1])
-                    offsets.append((first + j - 1 + fraction) * step - cut - duration / 2)
+                    crossings = []
+                    for target in ((.25, .5, .75) if holdout else (.5,)):
+                        edges = [j for j in range(1, len(level)) if level[j-1] < target <= level[j]]
+                        if len(edges) != 1:
+                            raise ValueError("No unique crossing in the independently decoded transition")
+                        j, = edges
+                        fraction = (target-level[j-1]) / (level[j]-level[j-1])
+                        crossings.append((first + j - 1 + fraction) * step)
+                    offsets.append(median(crossings) - cut - duration / 2)
+                    widths.append((crossings[-1]-crossings[0]) / 6)
                 if (len(offsets) < 3 or abs(median(offsets) - shifts[region]) > 30 or
                         max(abs(v-shifts[region]) for v in offsets) > 60):
                     raise ValueError("Decoded transitions do not independently establish this region's timing")
                 recovered.append(f"{median(offsets) / 6:.3f}")
+                if holdout:
+                    width = median(widths)
+                    if clip == 0:
+                        primary_widths.append(width)
+                    elif clip == 4:
+                        if width < primary_widths[region] + 28:
+                            raise ValueError("Midpoint impostor must have measurably different slopes")
+                    elif abs(width - primary_widths[region]) > 6:
+                        raise ValueError("A valid held-out transition changed its decoded shape")
             print(f"EDIT_MEDIA group={family} id={clip} recoveredMs={','.join(recovered)} overlay={overlay}")
 
 
@@ -2004,13 +2029,14 @@ def prepare_direct_avc(scratch, android=False, stack=False):
             raise ValueError("Cannot install the isolated cadence test in this reader revision")
         label = "CADENCE" if mode == "direct-avc-cadence" else "CUT_BOUNDS"
         source = source.replace(marker, direct_avc_payload(kit, label) + "\n" + marker)
-    if not android and mode == "direct-avc-edit-mix":
+    if not android and mode in ("direct-avc-edit-mix", "direct-avc-soft-match"):
         marker = "    private fun checkDeadline(deadline: Long)"
         bounds, division, _ = direct_avc_payload(kit, "CUT_BOUNDS").partition(
             "    @Test fun independentCutIntervalsRefineOnlyAcceptedPictures()")
         if not division or source.count(marker) != 1:
             raise ValueError("The frozen cut estimator cannot be staged without modification")
-        source = source.replace(marker, bounds + direct_avc_payload(kit, "EDIT_MIX") + "\n" + marker)
+        probe = "SOFT_MATCH" if mode == "direct-avc-soft-match" else "EDIT_MIX"
+        source = source.replace(marker, bounds + direct_avc_payload(kit, probe) + "\n" + marker)
     if android:
         source = direct_avc_android_source(kit, source)
     if stack:
@@ -2075,7 +2101,7 @@ def prepare_direct_avc(scratch, android=False, stack=False):
 def verify_direct_avc(path):
     suite = ET.parse(path).getroot()
     mode = os.environ.get("GA_PROBE_MODE")
-    extended = mode in ("direct-avc-cadence", "direct-avc-cut-bounds", "direct-avc-edit-mix")
+    extended = mode in ("direct-avc-cadence", "direct-avc-cut-bounds", "direct-avc-edit-mix", "direct-avc-soft-match")
     if (int(suite.get("tests", "0")) != (3 if extended else 2) or int(suite.get("failures", "-1")) != 0 or
             int(suite.get("errors", "-1")) != 0 or int(suite.get("skipped", "-1")) != 0):
         raise ValueError("Direct decoder score or accuracy tests did not pass")
@@ -2088,10 +2114,13 @@ def verify_direct_avc(path):
         if tuple(row["evidence"].split(",")) != P38_STACK_HASHES:
             raise ValueError("Earlier six-clip evidence changed")
         verify_cut_bounds(output)
-    if mode == "direct-avc-edit-mix":
+    if mode in ("direct-avc-edit-mix", "direct-avc-soft-match"):
         if tuple(row["evidence"].split(",")) != P38_STACK_HASHES:
             raise ValueError("Earlier six-clip evidence changed")
-        verify_edit_mix(output)
+        if mode == "direct-avc-edit-mix":
+            verify_edit_mix(output)
+        else:
+            verify_soft_match(output)
 
 
 def verify_edit_mix(output):
@@ -2142,6 +2171,88 @@ def verify_edit_mix(output):
     if wrong:
         raise ValueError("Held-out edit gates failed: " + "; ".join(wrong))
     print("EDIT_MIX_ACCURACY=PASS (generated video only)", flush=True)
+
+
+P55_EDIT_HASHES = (
+    ("8696a04aa96ec109f9bbcb32091157422ca9521992882b1d5d40a9ede2d5d0da",
+     "15905343f2b01fad0bf7e77f43beaa0741e6a631cc1bf86d5c37ff298a2d4f66",
+     "a1fc0a70972e178c695313bfb808e963f14257e2890392e4ca13a5b98cb52f05",
+     "404e3053079828bb1640a693759b61fa3902f4f387bea7bd269818a049ac4950",
+     "71c8a38bd91f9b97fee773b7248c97495ec3a95ae928d8b8b7f2a9269048a5e8",
+     "c3b5bce8e8c7c70f145910d94ce603a110f934e2965b208fb92c7801a6c4de7e"),
+    ("92d33b602f00167d0d18e14a177012659ef1f08e3a8a4f227a2b50be79baca68",
+     "544a81415e20c0f3b9f583125df15a7cb645631d8d273ca91f8b626e8121953d"),
+    ("593d444181d0fd4a3e772a805e85e6c47504c2c2978461d05a7f3b991db53e14",
+     "e82e349841ca58cfc89486948798dc76f4e4e0956c61e252007b3a57370b1d5d"),
+)
+
+
+def verify_soft_match(output):
+    truth = {(0, 1): 20000, (0, 2): -20000, (0, 3): None, (0, 4): None, (0, 5): None,
+             (1, 1): None, (2, 1): 20000, (3, 1): 0, (3, 2): 24000, (3, 3): -18000,
+             (3, 4): None, (3, 5): None}
+    old_results = {(0, 1): ("20500", "12500", "bounded"), (0, 2): ("-20500", "-20833", "bounded"),
+                   (2, 1): ("20500", "null", "unsupported")}
+    guards = {"missing-region": {"soft-unsupported"}, "declined-coarse": {"hard-original-rejection"},
+              "declined-hard": {"hard-conflict"}, "same-midpoint": {"soft-shape-conflict"},
+              "changed-region": {"soft-time-conflict", "soft-inconsistent"}}
+    expected = set(truth) | {(group, 0) for group in range(4)}
+    seen, checked, hashes, wrong = set(), set(), set(), []
+    for line in output.splitlines():
+        if not line.startswith(("SOFT_SCORE ", "SOFT_REFERENCE ", "SOFT_GUARD ")):
+            continue
+        print(line, flush=True)
+        r = dict(token.split("=",1) for token in line.split()[1:])
+        if line.startswith("SOFT_GUARD "):
+            case = r["label"]
+            if case not in guards or case in checked:
+                raise ValueError("Unexpected or repeated safeguard test")
+            checked.add(case)
+            if r["us"] != "null" or r["reason"] not in guards[case]:
+                wrong.append(f"GUARD {case}: {r['us']} {r['reason']}")
+            continue
+        ref = line.startswith("SOFT_REFERENCE ")
+        group, i = key = (int(r["group"]), 0 if ref else int(r["id"]))
+        if key in seen or key not in expected or (ref != (i == 0)):
+            raise ValueError("Unexpected or duplicate gradual-matching result")
+        seen.add(key)
+        n = ((720 if ref else 864) if group == 3 else (576 if ref else 1080))
+        if (int(r["packets"]) != int(r["outputs"]) or int(r["outputs"]) < n or int(r["raw"]) != n or
+                int(r["scored"]) != n or not re.fullmatch(r"[a-f0-9]{64}",r["hash"]) or r["hash"] in hashes):
+            raise ValueError("Missing native source evidence for gradual test")
+        hashes.add(r["hash"])
+        if group < 3 and r["hash"] != P55_EDIT_HASHES[group][i]:
+            raise ValueError("Not the exact pictures used in the recorded failure")
+        if ref:
+            if not 0 < int(r["totalNs"]) <= 45_000_000_000:
+                raise ValueError("Hosted Quick deadline exceeded")
+            continue
+        old, hard, hard_status = r["original"], r["hard"], r["hardStatus"]
+        if group < 3 and (old,hard,hard_status) != old_results.get(key, ("null","null","original-rejection")):
+            raise ValueError("Did not reproduce the original held-out outcome")
+        if (old == "null" or hard_status != "unsupported") and (r["us"] != hard or r["reason"] != "hard-"+hard_status):
+            wrong.append(f"CHANGED PRIOR DECISION {key}")
+        answer = None if r["us"] == "null" else int(r["us"])
+        target = truth[key]
+        if target is None:
+            if answer is not None:
+                wrong.append(f"FALSE_MATCH {key}: {answer}")
+        elif answer is None:
+            wrong.append(f"LOST_MATCH {key}: coarse={old}, {r['reason']}")
+        elif abs(answer-target) > (2000 if target == 0 else 8000):
+            wrong.append(f"WRONG_OFFSET {key}: {answer} for {target}")
+        if target is not None and group >= 2 and answer is not None:
+            counts = [int(n) for n in r["events"].split(",")]
+            if (old == "null" or hard_status != "unsupported" or hard != "null" or r["reason"] != "gradual" or
+                    len(counts) != 3 or min(counts) < 6 or not 0 <= int(r["holdError"]) <= 6000):
+                wrong.append(f"NO HELD-OUT WITNESSES {key}")
+        if int(r["fitNs"]) <= 0:
+            raise ValueError("Missing time for the optional step")
+    if seen != expected or checked != set(guards):
+        raise ValueError("Missing clips or safeguards from the gradual test")
+    if wrong:
+        raise ValueError("Gradual evidence gates failed: " + "; ".join(wrong))
+    print("SOFT_ACCURACY=PASS (host synthetic only)", flush=True)
 
 
 def verify_cadence_scores(output):
@@ -3168,6 +3279,7 @@ def main():
     parser.add_argument("--cadence-fixtures", action="store_true", help="Qualify independent 24/30 fps 1080p scene clocks")
     parser.add_argument("--cut-holdout", action="store_true", help="Qualify independent 30/24 fps reversed-cadence source clips")
     parser.add_argument("--edit-mix", action="store_true", help="Qualify independent edits, a real repeated motif, and dissolve timing")
+    parser.add_argument("--edit-holdout", action="store_true", help="Qualify unseen eased transitions and same-midpoint mismatches")
     parser.add_argument("--verify-direct-avc", action="store_true", help="Verify the hosted native decode and matcher receipts")
     parser.add_argument("--prepare-direct-avc-android", action="store_true", help="Stage the synthetic hosted Android decoder probe")
     parser.add_argument("--verify-direct-avc-android", choices=["candidate", "pair"], help="Check Android Quick and native playback receipts")
@@ -3216,8 +3328,8 @@ def main():
     if args.cadence_fixtures or args.cut_holdout:
         generate_cadence_fixtures(args.directory, holdout=args.cut_holdout)
         return
-    if args.edit_mix:
-        generate_edit_mix(args.directory)
+    if args.edit_mix or args.edit_holdout:
+        generate_edit_mix(args.directory, holdout=args.edit_holdout)
         return
     if args.prepare_direct_avc:
         prepare_direct_avc(args.directory)
