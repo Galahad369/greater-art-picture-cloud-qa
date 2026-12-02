@@ -166,6 +166,120 @@ def generate_cadence_fixtures(directory, holdout=False):
               f"truthTicks={delay} intervalTicks={relative} ticksPerSecond={CADENCE_HZ}")
 
 
+def generate_edit_mix(directory):
+    # Truth stays on the fixture side. Production receives only MP4 pictures and timestamps.
+    for family, size in enumerate((6, 2, 2)):
+        for clip in range(size):
+            fps = 24 if clip == 0 else 30
+            step = CADENCE_HZ // fps
+            rng = random.Random((93983, 37489, 17041)[family] + (50000 if clip == 5 else 0))
+            if family == 1:
+                cuts = [0, 1200, 2700, 4200]  # Repeat every second, not just in one scoring window.
+            else:
+                cuts = [0]
+                while (tick := cuts[-1] + rng.randrange(2550, 3510)) < HD[2] * CADENCE_HZ:
+                    cuts.append(tick)
+            scenes = [bytes(rng.randrange(40, 216) for _ in range(GRID)) for _ in cuts]
+            if family == 0:
+                for i in range(6, len(scenes), 6):
+                    scenes[i] = scenes[2]  # A recurring image in an otherwise nonperiodic edit.
+            fades = [1440 if i and (family == 2 or family == 0 and i % 3 == 0) else 0 for i in range(len(cuts))]
+            shifts = ((0, 0, 0), (120, 120, 120), (-120, -120, -120), (120, 2700, -1800),
+                      (24000, 24000, 24000), (0, 0, 0))[clip]
+            overlay = family == 0 and clip in (1, 2)
+            frames = []
+            for pts in range(0, HD[2] * CADENCE_HZ, step):
+                tick = pts - shifts[min(2, pts // (24 * CADENCE_HZ))]
+                if family == 1:
+                    tick %= CADENCE_HZ
+                i = max(0, bisect_right(cuts, tick) - 1)
+                elapsed = tick - cuts[i]
+                image = scenes[i]
+                if fades[i] and 0 <= elapsed < fades[i]:
+                    image = bytes((a * (fades[i] - elapsed) + b * elapsed + fades[i] // 2) // fades[i]
+                                  for a, b in zip(scenes[i-1], image, strict=True))
+                if overlay:
+                    image = bytearray(image)
+                    for y in (14, 15):
+                        for x in range(4, 12):
+                            p = y * SIDE + x
+                            ink = 212 if (x + y + pts // 1500) % 3 else 46
+                            image[p] = (image[p] + ink) // 2
+                frames.append(bytes(image))
+            path = directory / f"editmix-{family}-{clip}.mp4"
+            encode(path, b"".join(frames), HD, fps=fps)
+            raw = decode_checked(path, len(frames), HD, fps=fps)
+            meta = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
+                "-show_entries", "stream=time_base:packet=pts", "-of", "json", str(path),
+            ], timeout=180))
+            unit = Fraction(meta["streams"][0]["time_base"]) * CADENCE_HZ
+            stamps = [int(p["pts"]) * unit for p in meta["packets"]]
+            if stamps != list(range(0, HD[2] * CADENCE_HZ, step)):
+                raise ValueError("Encoded edit lost its presentation cadence")
+            decoded = [raw[p:p + GRID] for p in range(0, len(raw), GRID)]
+            if max(mean_pixel_difference(a, b) for a, b in zip(decoded, frames, strict=True)) > 12:
+                raise ValueError("Encoded pictures differ from the intended edits")
+            if clip == 0:
+                primary, primary_cuts, primary_fades = decoded, cuts, fades
+            if family == 1:
+                repeat_error = max(mean_pixel_difference(a, b) for a, b in zip(decoded[:-fps], decoded[fps:], strict=True))
+                motion = median(mean_pixel_difference(a, b) for a, b in zip(decoded, decoded[fps // 2:]))
+                if repeat_error > 4 or motion < 25:
+                    raise ValueError("Periodic evidence must actually repeat on screen and must not be a still")
+                if clip:
+                    for start, stop in CADENCE_WINDOWS:
+                        for sec in range(start, stop):
+                            for phase in (600, 1800, 3350, 5000):
+                                tick = sec * CADENCE_HZ + phase
+                                a = primary[round(tick / (CADENCE_HZ // 24))]
+                                for alias in (-CADENCE_HZ, 0, CADENCE_HZ):
+                                    b = decoded[round((tick + shifts[0] + alias) / step)]
+                                    if mean_pixel_difference(a, b) > 5:
+                                        raise ValueError("Decoded pair does not really match at all three aliases")
+                print(f"EDIT_MEDIA group={family} id={clip} repeatError={repeat_error:.3f} motion={motion:.3f}")
+                continue
+            # Recover midpoint times from decoded pixels projected between their two actual
+            # plateau frames. Ignore the caption strip. This is independent of the app scorer.
+            recovered = []
+            for region, (start, stop) in enumerate(CADENCE_WINDOWS):
+                if clip:
+                    distances = []
+                    for j in range(len(primary_cuts)-1):
+                        plateau = (primary_cuts[j] + primary_fades[j] + primary_cuts[j+1]) // 2
+                        if start * CADENCE_HZ <= plateau < stop * CADENCE_HZ:
+                            a = primary[round(plateau / (CADENCE_HZ // 24))][:13*SIDE]
+                            b = decoded[round((plateau + shifts[region]) / step)][:13*SIDE]
+                            distances.append(mean_pixel_difference(a, b))
+                    if len(distances) < 8 or (median(distances) < 25 if clip == 5 else max(distances) > 6):
+                        raise ValueError("Cross-file scene identities contradict this edit")
+                offsets = []
+                for cut, duration in zip(cuts, fades, strict=True):
+                    if not duration or not start * CADENCE_HZ <= cut < stop * CADENCE_HZ:
+                        continue
+                    begin = cut + shifts[region]
+                    first = (begin - 1) // step
+                    last = (begin + duration + step - 1) // step
+                    old, new = decoded[first][:13*SIDE], decoded[last][:13*SIDE]
+                    delta = [b-a for a, b in zip(old, new, strict=True)]
+                    norm = sum(d*d for d in delta)
+                    if norm < 100 * len(delta):
+                        raise ValueError("Dissolve endpoints are indistinguishable")
+                    level = [sum((b-a)*d for a, b, d in zip(old, decoded[j][:13*SIDE], delta, strict=True)) / norm
+                             for j in range(first, last+1)]
+                    edges = [j for j in range(1, len(level)) if level[j-1] < .5 <= level[j]]
+                    if len(edges) != 1:
+                        raise ValueError("No unique midpoint in the independently decoded transition")
+                    j, = edges
+                    fraction = (.5-level[j-1]) / (level[j]-level[j-1])
+                    offsets.append((first + j - 1 + fraction) * step - cut - duration / 2)
+                if (len(offsets) < 3 or abs(median(offsets) - shifts[region]) > 30 or
+                        max(abs(v-shifts[region]) for v in offsets) > 60):
+                    raise ValueError("Decoded transitions do not independently establish this region's timing")
+                recovered.append(f"{median(offsets) / 6:.3f}")
+            print(f"EDIT_MEDIA group={family} id={clip} recoveredMs={','.join(recovered)} overlay={overlay}")
+
+
 def bench_rows(log):
     return [dict(item.split("=", 1) for item in line.split())
             for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("pair=")]
@@ -1890,6 +2004,13 @@ def prepare_direct_avc(scratch, android=False, stack=False):
             raise ValueError("Cannot install the isolated cadence test in this reader revision")
         label = "CADENCE" if mode == "direct-avc-cadence" else "CUT_BOUNDS"
         source = source.replace(marker, direct_avc_payload(kit, label) + "\n" + marker)
+    if not android and mode == "direct-avc-edit-mix":
+        marker = "    private fun checkDeadline(deadline: Long)"
+        bounds, division, _ = direct_avc_payload(kit, "CUT_BOUNDS").partition(
+            "    @Test fun independentCutIntervalsRefineOnlyAcceptedPictures()")
+        if not division or source.count(marker) != 1:
+            raise ValueError("The frozen cut estimator cannot be staged without modification")
+        source = source.replace(marker, bounds + direct_avc_payload(kit, "EDIT_MIX") + "\n" + marker)
     if android:
         source = direct_avc_android_source(kit, source)
     if stack:
@@ -1954,7 +2075,7 @@ def prepare_direct_avc(scratch, android=False, stack=False):
 def verify_direct_avc(path):
     suite = ET.parse(path).getroot()
     mode = os.environ.get("GA_PROBE_MODE")
-    extended = mode in ("direct-avc-cadence", "direct-avc-cut-bounds")
+    extended = mode in ("direct-avc-cadence", "direct-avc-cut-bounds", "direct-avc-edit-mix")
     if (int(suite.get("tests", "0")) != (3 if extended else 2) or int(suite.get("failures", "-1")) != 0 or
             int(suite.get("errors", "-1")) != 0 or int(suite.get("skipped", "-1")) != 0):
         raise ValueError("Direct decoder score or accuracy tests did not pass")
@@ -1967,6 +2088,60 @@ def verify_direct_avc(path):
         if tuple(row["evidence"].split(",")) != P38_STACK_HASHES:
             raise ValueError("Earlier six-clip evidence changed")
         verify_cut_bounds(output)
+    if mode == "direct-avc-edit-mix":
+        if tuple(row["evidence"].split(",")) != P38_STACK_HASHES:
+            raise ValueError("Earlier six-clip evidence changed")
+        verify_edit_mix(output)
+
+
+def verify_edit_mix(output):
+    # Group 1 is a genuine three-way offset tie; group 2 has one provable
+    # offset despite having no hard cuts. A refusal on the latter loses a match.
+    truth = {(0, 1): 20000, (0, 2): -20000, (0, 3): None, (0, 4): None,
+             (0, 5): None, (1, 1): None, (2, 1): 20000}
+    seen, hashes, wrong = set(), set(), []
+    for line in output.splitlines():
+        if not line.startswith(("EDIT_SCORE ", "EDIT_REFERENCE ")):
+            continue
+        print(line, flush=True)
+        r = dict(token.split("=", 1) for token in line.split()[1:])
+        is_ref = line.startswith("EDIT_REFERENCE ")
+        key = (int(r["group"]), 0 if is_ref else int(r["id"]))
+        if key in seen or (key not in truth and key not in {(0, 0), (1, 0), (2, 0)}):
+            raise ValueError("Unexpected or duplicate mixed-edit result")
+        seen.add(key)
+        expected_frames = 576 if is_ref else 1080
+        if (int(r["packets"]) != int(r["outputs"]) or int(r["outputs"]) < expected_frames or
+                int(r["raw"]) != expected_frames or int(r["scored"]) != expected_frames or
+                not re.fullmatch(r"[0-9a-f]{64}", r["hash"]) or r["hash"] in hashes):
+            raise ValueError("Missing, duplicated, or thinned native picture evidence")
+        hashes.add(r["hash"])
+        if is_ref:
+            if not 0 < int(r["totalNs"]) <= 45_000_000_000:
+                raise ValueError("Hosted Quick deadline exceeded")
+            continue
+        target = truth[key]
+        original = None if r["original"] == "null" else int(r["original"])
+        actual = None if r["offsetUs"] == "null" else int(r["offsetUs"])
+        if original is None and (actual is not None or r["status"] != "original-rejection"):
+            raise ValueError("An originally rejected match was promoted")
+        if actual is None and original is not None and r["status"] not in ("unsupported", "conflict", "ambiguous", "too-wide"):
+            raise ValueError("Missing reason for refusal after a coarse match")
+        if target is None and actual is not None:
+            wrong.append(f"FALSE_MATCH group={key[0]} id={key[1]} us={actual}")
+        elif target is not None and actual is None:
+            wrong.append(f"LOST_MATCH group={key[0]} id={key[1]} original={original} reason={r['status']}")
+        elif target is not None:
+            low, high = int(r["low"]), int(r["high"])
+            cuts = [int(n) for n in r["cuts"].split(",")]
+            if (abs(actual-target) > 8000 or not low <= target <= high or actual != int((low+high)/2) or
+                    r["status"] != "bounded" or not 0 < high-low <= 33334 or len(cuts) != 3 or min(cuts) < 6):
+                wrong.append(f"WRONG_OFFSET group={key[0]} id={key[1]} us={actual} expected={target}")
+    if seen != set(truth) | {(0, 0), (1, 0), (2, 0)}:
+        raise ValueError("Incomplete held-out edited corpus")
+    if wrong:
+        raise ValueError("Held-out edit gates failed: " + "; ".join(wrong))
+    print("EDIT_MIX_ACCURACY=PASS (generated video only)", flush=True)
 
 
 def verify_cadence_scores(output):
@@ -2992,6 +3167,7 @@ def main():
     parser.add_argument("--prepare-direct-avc", action="store_true", help="Stage the isolated direct AVC and unchanged-matcher probe")
     parser.add_argument("--cadence-fixtures", action="store_true", help="Qualify independent 24/30 fps 1080p scene clocks")
     parser.add_argument("--cut-holdout", action="store_true", help="Qualify independent 30/24 fps reversed-cadence source clips")
+    parser.add_argument("--edit-mix", action="store_true", help="Qualify independent edits, a real repeated motif, and dissolve timing")
     parser.add_argument("--verify-direct-avc", action="store_true", help="Verify the hosted native decode and matcher receipts")
     parser.add_argument("--prepare-direct-avc-android", action="store_true", help="Stage the synthetic hosted Android decoder probe")
     parser.add_argument("--verify-direct-avc-android", choices=["candidate", "pair"], help="Check Android Quick and native playback receipts")
@@ -3039,6 +3215,9 @@ def main():
         return
     if args.cadence_fixtures or args.cut_holdout:
         generate_cadence_fixtures(args.directory, holdout=args.cut_holdout)
+        return
+    if args.edit_mix:
+        generate_edit_mix(args.directory)
         return
     if args.prepare_direct_avc:
         prepare_direct_avc(args.directory)

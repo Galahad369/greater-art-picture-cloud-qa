@@ -21,6 +21,7 @@ on:
           - direct-avc-host
           - direct-avc-cadence
           - direct-avc-cut-bounds
+          - direct-avc-edit-mix
           - direct-avc-android
           - direct-avc-android-low-cpu
           - direct-avc-stack-ui

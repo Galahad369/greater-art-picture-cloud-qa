@@ -2448,6 +2448,33 @@ GA_DIRECT_AVC_CADENCE_END */
     }
 GA_DIRECT_AVC_CUT_BOUNDS_END */
 
+/* GA_DIRECT_AVC_EDIT_MIX_BEGIN
+    @Test fun qualifyNewEditsWithTheUnchangedCutEstimator() {
+        val windows = stackPictureWindows(72_000_000L, quick)
+        val plans = stackPictureCompanionWindows(windows, 72_000_000L, quick)
+        for ((group, size) in listOf(6, 2, 2).withIndex()) {
+            val start = System.nanoTime()
+            val deadline = start + 45_000_000_000L
+            val ref = read("hd/editmix-$group-0.mp4", windows, deadline)
+            val anchors = prepareStackPictureReference(ref.frames) { checkDeadline(deadline) }
+            for (id in 1 until size) {
+                val other = read("hd/editmix-$group-$id.mp4", plans, deadline)
+                val coarse = anchors?.let {
+                    estimateStackPictureOffset(it, other.frames, quick) { checkDeadline(deadline) }
+                }?.offsetUs?.roundToLong()
+                val fit = cutBounds(ref.frames, other.frames, windows, coarse, deadline)
+                println("EDIT_SCORE group=$group id=$id original=$coarse offsetUs=${fit.us} status=${fit.status} " +
+                    "low=${fit.low} high=${fit.high} cuts=${fit.counts.joinToString(",")} " +
+                    "packets=${other.packets} outputs=${other.output} raw=${other.raw} scored=${other.frames.size} " +
+                    "hash=${selectedHash(plans, other.frames)}")
+            }
+            checkDeadline(deadline)
+            println("EDIT_REFERENCE group=$group packets=${ref.packets} outputs=${ref.output} raw=${ref.raw} " +
+                "scored=${ref.frames.size} hash=${selectedHash(windows, ref.frames)} totalNs=${System.nanoTime()-start}")
+        }
+    }
+GA_DIRECT_AVC_EDIT_MIX_END */
+
 /* GA_DIRECT_AVC_ANDROID_IMPORTS_BEGIN
 import android.os.Build
 import android.os.ParcelFileDescriptor
