@@ -1910,7 +1910,7 @@ internal object CloudDirectStackProbe {
     return decoder, service, reader, direct_avc_payload(kit, "STACK_TEST")
 
 
-def stage_cut_bounds_for_stack(kit, decoder):
+def stage_cut_bounds_for_stack(kit, decoder, *, with_fades=False):
     # Reuse the exact P53 calculation. Replace only its host deadline callback with Android cancellation.
     body = direct_avc_payload(kit, "CUT_BOUNDS").partition("    @Test fun independentCutIntervals")[0]
     if body.count("deadline: Long") != 1 or body.count("checkDeadline(deadline)") != 1:
@@ -1936,6 +1936,26 @@ def stage_cut_bounds_for_stack(kit, decoder):
                     }"""
     if decoder.count(original) != 1 or decoder.count("private fun cutBounds(") != 0:
         raise ValueError("Unexpected pinned scorer call; will not modify the sandbox checkout")
+    if with_fades:
+        soft, boundary, _ = direct_avc_payload(kit, "SOFT_MATCH").partition("    @Test fun gradualWitnesses")
+        if (not boundary or soft.count("deadline: Long") != 1 or soft.count("checkDeadline(deadline)") != 2
+                or soft.count("quick.maxShiftUs") != 2 or decoder.count("import java.nio.ByteBuffer\n") != 1):
+            raise ValueError("Cannot transplant the tested gradual calculation intact")
+        decoder = decoder.replace("import java.nio.ByteBuffer\n", "import java.nio.ByteBuffer\nimport kotlin.math.roundToLong\n")
+        body += "\n" + soft.replace("deadline: Long", "checkpoint: () -> Unit").replace(
+            "checkDeadline(deadline)", "checkpoint()").replace("quick.maxShiftUs", "StackPictureSearch.QUICK.maxShiftUs")
+        before = replacement.index('                            android.util.Log.i(')
+        after = replacement.index('                        } else if (coarse')
+        replacement = replacement[:before] + """                            val fade = softFit(reference.frames, read.samples.frames, reference.windows, initial, fit) {
+                                analysisContext.ensureActive()
+                            }
+                            android.util.Log.i("GA-DirectAvcStack", "STACK_FADE original=$initial hard=${fit.status} " +
+                                "us=${fade.us} reason=${fade.reason} events=${fade.counts.joinToString(",")} holdUs=${fade.holdError} " +
+                                "matchNs=${System.nanoTime() - matchStart}")
+                            if (coarse != null && fade.us != null) result[file.path] = coarse.copy(
+                                offsetMs = Math.round(fade.us / 1000.0), offsetUs = fade.us.toDouble())
+""" + replacement[after:]
+        replacement = replacement.replace("                        val coarse =", "                        val matchStart = System.nanoTime()\n                        val coarse =", 1)
     return decoder.replace(original, replacement, 1) + "\n" + body.strip("\n") + "\n"
 
 
@@ -2044,8 +2064,8 @@ def prepare_direct_avc(scratch, android=False, stack=False):
         service = decoder.with_name("PlaybackService.kt")
         decoder_source, service_source, source, test = direct_stack_sources(
             kit, decoder.read_text(encoding="utf-8"), service.read_text(encoding="utf-8"), source)
-        if mode == "direct-avc-stack-cut-bounds":
-            decoder_source = stage_cut_bounds_for_stack(kit, decoder_source)
+        if mode in ("direct-avc-stack-cut-bounds", "direct-avc-stack-soft-match"):
+            decoder_source = stage_cut_bounds_for_stack(kit, decoder_source, with_fades=mode == "direct-avc-stack-soft-match")
         decoder.write_text(decoder_source, encoding="utf-8")
         service.write_text(service_source, encoding="utf-8")
         mode = os.environ.get("GA_PROBE_MODE")
@@ -2083,6 +2103,10 @@ def prepare_direct_avc(scratch, android=False, stack=False):
         if mode == "direct-avc-stack-cut-bounds":
             for clip, fps, *_ in CADENCE_CASES:
                 filename = f"cadence-{clip}.mp4"
+                verified_stack_remux(assets / "hd" / filename, output / filename, HD[2] * fps, fps=fps)
+        elif mode == "direct-avc-stack-soft-match":
+            for clip, fps in enumerate((30, 24, 24, 24, 24, 24)):
+                filename = f"editmix-3-{clip}.mp4"
                 verified_stack_remux(assets / "hd" / filename, output / filename, HD[2] * fps, fps=fps)
         else:
             for filename, count in DIRECT_STACK_FIXTURES.items():
@@ -2434,6 +2458,9 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
 
 def verify_direct_stack(log):
     lines = log.read_text(encoding="utf-8").splitlines()
+    if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-soft-match":
+        verify_stack_fades(lines)
+        return
     if os.environ.get("GA_PROBE_MODE") != "direct-avc-stack-cut-bounds":
         stack_ui_receipts(lines)
         return
@@ -2527,7 +2554,58 @@ def verify_stack_stale_review(log):
         raise ValueError(f"Playback paused during Quick: {', '.join(interrupted_scans)}")
 
 
-def stack_ui_receipts(lines, action="apply", cut_bounds=False):
+P56_FADE_HASHES = (
+    "4d7711a8956d5ef5e35854e5731d6ee58ff7fe06dfe00e40cd029db0366c16ac",
+    "8686638c54dd94af3579fd13fd2d71a8273caf28c50e26948502e98d92764c35",
+    "0adfbe5977bb427683e100918ff7c979cb91b5b39b51181d4798a57c054f20b0",
+    "50e87a5396308a5df6d712e7afe80c5b39e130d52857c3b3419418d8c36bff6b",
+    "e8b8bffe4a2007f6c3cf3b07f2f71dd5a0730c69171671a82241b2de6e32f136",
+    "23b1671d88bd0b0f324dec67b34999d258aa1e0a311193e544282b78547bfbe2",
+)
+
+
+def verify_stack_fades(lines):
+    _, video_ok, apply_ok = stack_ui_receipts(lines, fades=True)
+    def records(label, section):
+        return [dict(field.split("=", 1) for field in line.split()[1:]) for line in section if line.startswith(label + " ")]
+    seed, = records("STACK_FADE_SEED", lines)
+    original = "null,60000,-60000,null,125000,-75000"
+    review, = records("STACK_FADE_REVIEW", lines)
+    if (seed["us"] != original or not 29.9 < float(seed["playbackFps"]) < 30.1 or review != {
+            "checkedRows": "5", "proposals": "132,24225,-17676,null,null", "before": original}):
+        raise ValueError("No exact pre-Apply offsets and visible per-row evidence")
+    start, end, shown, done = [next(i for i,line in enumerate(lines) if line.startswith(label + " "))
+                               for label in ("STACK_FADE_SEED","STACK_AVC_SCAN","STACK_FADE_REVIEW","STACK_AVC_RECEIPT")]
+    if not start < end < shown < done or records("STACK_FADE", lines[end:]):
+        raise ValueError("Fade receipts are not from the live tap-to-Review interval")
+    cols = ("original", "us", "reason")
+    smoke = sorted(tuple(r[c] for c in cols) for r in records("STACK_FADE", lines[:start]))
+    if smoke != [("500000","500000","hard-original-cadence"), ("null","null","hard-original-rejection"),
+                 ("null","null","hard-original-rejection")]:
+        raise ValueError("Missing unchanged smoke controls or stray estimates")
+    fits = records("STACK_FADE", lines[start+1:end])
+    wanted = [("0","132","gradual"), ("25000","24225","gradual"), ("-16500","-17676","gradual"),
+              ("25000","null","soft-shape-conflict"), ("null","null","hard-original-rejection")]
+    if ([tuple(r[c] for c in cols) for r in fits] != wanted or
+            any(r["hard"] != ("original-rejection" if i == 4 else "unsupported") or int(r["matchNs"]) <= 0 or
+                (r["events"] != "10,10,10" or not 0 <= int(r["holdUs"]) <= 6000 if i < 3
+                 else r["events"] != "0,0,0" or r["holdUs"] != "-1") for i,r in enumerate(fits))):
+        raise ValueError("Bad fade estimate, missing scene evidence, or false acceptance")
+    print("STACK_FADE_APPLY reviewAndApply=true exactHashes=6 refusedOffsetsUs=125000,-75000 "
+          f"matchingMs={sum(int(r['matchNs']) for r in fits)/1e6:.3f}", flush=True)
+    windows, settled_ok = stack_jank_windows(lines, "fade")
+    quiet = all(int(w["frames"]) >= 90 and 10 * int(w["late"]) <= int(w["frames"]) and
+                int(w["overrunP50Ns"]) <= 0 for w in windows)
+    for tag, phases in (("STACK_AVC_VIDEO", ("idle","scan")), ("STACK_AVC_POST", ("post",)), ("STACK_JANK_SETTLED", ("settled",))):
+        row, = records(tag, lines)
+        for phase in phases:
+            video_ok &= int(row[phase+"Rendered"])*1000 >= int(row[phase+"Ms"])*28
+    print(f"STACK_FADE_PLAYBACK fullRateVideo={video_ok and settled_ok} applyRecovery={apply_ok} quietUi={quiet}", flush=True)
+    if not (video_ok and settled_ok and apply_ok and quiet):
+        raise ValueError("Fade accuracy and real Apply passed; full-rate video, Apply recovery or UI smoothness did not")
+
+
+def stack_ui_receipts(lines, action="apply", cut_bounds=False, fades=False):
     def receipt(label):
         records = [dict(token.split("=", 1) for token in line.split()[1:])
                    for line in lines if line.startswith(label + " ")]
@@ -2550,6 +2628,10 @@ def stack_ui_receipts(lines, action="apply", cut_bounds=False):
         expected.update(packets="6324", outputs="6324", scored="5760",
                         proposedUs="0,0,null,20833,-20833", appliedUs="null,0,0,125000,20833,-20833",
                         evidence=",".join(P52_HASHES[i] for i in (0, 1, 2, 5, 3, 4)))
+    if fades:
+        assert action == "apply" and not cut_bounds
+        expected.update(packets="5154", outputs="5154", scored="5040", proposedUs="132,24225,-17676,null,null",
+                        appliedUs="null,132,24225,-17676,125000,-75000", evidence=",".join(P56_FADE_HASHES))
     if any(result.get(key) != value for key, value in expected.items()):
         raise ValueError("Full six-clip parity, real video, Review, or Apply behavior is missing")
     scanned = int(scan["scanMs"])
