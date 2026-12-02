@@ -2152,12 +2152,27 @@ def verify_direct_stack(log):
         stack_ui_receipts(lines)
         return
     _, video_ok, apply_ok = stack_ui_receipts(lines, cut_bounds=True)
-    fits = [dict(token.split("=", 1) for token in line.split()[1:]) for line in lines if line.startswith("STACK_CUT ")]
+    seed = "STACK_CUT_SEED us=null,60000,-60000,125000,null,null"
+    if [line for line in lines if line.startswith("STACK_CUT_SEED ")] != [seed]:
+        raise ValueError("Missing or duplicate six-slot Stack starting state")
+    # Logcat also retains the preceding smoke-test process. Check those three
+    # results separately; only results from the seeded live scan belong to Review.
+    start = lines.index(seed)
+    end = next(i for i, line in enumerate(lines) if line.startswith("STACK_AVC_SCAN "))
+    def cuts(part):
+        return [dict(token.split("=", 1) for token in line.split()[1:])
+                for line in part if line.startswith("STACK_CUT ")]
+    smoke = cuts(lines[:start])
+    if (start >= end or cuts(lines[end:]) or
+            sorted((r["original"], r["us"], r["status"]) for r in smoke) != [
+                ("500000", "500000", "original-cadence"), ("null", "null", "original-rejection"),
+                ("null", "null", "original-rejection")]):
+        raise ValueError("Missing smoke controls or picture result outside the live scan")
+    fits = cuts(lines[start + 1:end])
     expected = [("0", "0", "original-cadence"), ("4500", "0", "bounded"),
                 ("null", "null", "original-rejection"), ("29500", "20833", "bounded"),
                 ("-12500", "-20833", "bounded")]
-    if (lines.count("STACK_CUT_SEED us=null,60000,-60000,125000,null,null") != 1 or
-            [(r["original"], r["us"], r["status"]) for r in fits] != expected or
+    if ([(r["original"], r["us"], r["status"]) for r in fits] != expected or
             any(r["cuts"] != "31,34,32" for r in fits if r["status"] == "bounded")):
         raise ValueError("Missing actual original proposals, P53 cut witnesses, or manual starting values")
     windows = [dict(token.split("=", 1) for token in l.split()[1:]) for l in lines if l.startswith("STACK_JANK_WINDOW ")]
