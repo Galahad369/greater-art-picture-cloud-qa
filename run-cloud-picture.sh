@@ -39,6 +39,7 @@ case "$mode" in
   direct-avc-android) fixture_options=(); worker_load=off; direct_android=default ;;
   direct-avc-android-low-cpu) fixture_options=(); worker_load=off; direct_android=low-cpu ;;
   direct-avc-stack-ui) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  direct-avc-stack-cut-bounds) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-jank) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-scan) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-controls) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
@@ -198,6 +199,9 @@ if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decode
   if [[ $mode == decoder-companions || $mode == decoder-image-surface || $mode == wider-partial || $mode == wider-user-flow || $mode == wider-playback || $mode == stack-flow ]]; then hd_options+=(--companion-probe); fi
   if [[ $mode == wider-partial ]]; then hd_options+=(--extend-wider-playback); fi
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
+  if [[ $mode == direct-avc-stack-cut-bounds ]]; then
+    python3 -B "$kit/make_fixtures.py" --cadence-fixtures "$test_assets/hd"
+  fi
   sha256sum "$test_assets/hd/"*.mp4
 fi
 if [[ $mode == wider-reuse || $mode == wider-partial || $mode == wider-playback ]]; then
@@ -388,7 +392,11 @@ if [[ $direct_android != off ]]; then
   [[ $("$adb" -s "$serial" shell "sha256sum '$guest/direct-avc'" | cut -d' ' -f1) == $(sha256sum "$scratch/direct-avc" | cut -d' ' -f1) ]]
   "$adb" -s "$serial" shell "chmod 700 '$guest/direct-avc'"
   if [[ $direct_android == stack-ui ]]; then
-    for name in reference shift-500ms shift-250ms unrelated shift-1000ms shift-1500ms; do
+    stack_names=(reference shift-500ms shift-250ms unrelated shift-1000ms shift-1500ms)
+    if [[ $mode == direct-avc-stack-cut-bounds ]]; then
+      stack_names=(cadence-0 cadence-1 cadence-2 cadence-5 cadence-3 cadence-4)
+    fi
+    for name in "${stack_names[@]}"; do
       fixture="$test_assets/direct-stack/$name.mp4"
       "$adb" -s "$serial" push "$fixture" "$guest/hd/$name.mp4"
       [[ $("$adb" -s "$serial" shell "sha256sum '$guest/hd/$name.mp4'" | cut -d' ' -f1) == $(sha256sum "$fixture" | cut -d' ' -f1) ]]
@@ -415,7 +423,9 @@ if [[ $direct_android != off ]]; then
       fi
     }
     stack_receipt=--verify-direct-avc-stack
-    if [[ $mode == direct-avc-stack-jank ]]; then
+    if [[ $mode == direct-avc-stack-cut-bounds ]]; then
+      run_stack stack-cut-bounds -e gaStackCutBounds true
+    elif [[ $mode == direct-avc-stack-jank ]]; then
       run_stack stack-jank-close -e gaStackJankArm close
       run_stack stack-jank-apply -e gaStackJankArm apply
       stack_receipt=--compare-stack-jank

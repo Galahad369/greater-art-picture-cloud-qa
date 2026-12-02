@@ -555,14 +555,14 @@ public final class CloudPictureReviewFreshnessTest {
         out.write(section("PATCH"))
 
 
-def verified_stack_remux(original, output, count):
+def verified_stack_remux(original, output, count, fps=FPS):
     subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-n", "-i", str(original),
         "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest",
         "-movflags", "+faststart", str(output),
     ], check=True, timeout=80)
-    check_video(output, count, HD)
+    check_video(output, count, HD, fps=fps)
     packet_receipt = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
                       "-show_data_hash", "sha256", "-show_entries", "packet=pts_time,dts_time,duration_time,data_hash",
                       "-of", "csv=p=0"]
@@ -1771,6 +1771,35 @@ internal object CloudDirectStackProbe {
     return decoder, service, reader, direct_avc_payload(kit, "STACK_TEST")
 
 
+def stage_cut_bounds_for_stack(kit, decoder):
+    # Reuse the exact P53 calculation. Replace only its host deadline callback with Android cancellation.
+    body = direct_avc_payload(kit, "CUT_BOUNDS").partition("    @Test fun independentCutIntervals")[0]
+    if body.count("deadline: Long") != 1 or body.count("checkDeadline(deadline)") != 1:
+        raise ValueError("P53 checkpoint did not match")
+    body = body.replace("deadline: Long", "checkpoint: () -> Unit").replace("checkDeadline(deadline)", "checkpoint()")
+    original = """                    is StackPictureReadResult.Ready -> estimateStackPictureOffset(anchors, read.samples.frames, search) {
+                        analysisContext.ensureActive()
+                    }?.let { result[file.path] = it }"""
+    replacement = """                    is StackPictureReadResult.Ready -> {
+                        val coarse = estimateStackPictureOffset(anchors, read.samples.frames, search) {
+                            analysisContext.ensureActive()
+                        }
+                        if (search == StackPictureSearch.QUICK) {
+                            val initial = coarse?.offsetUs?.let { Math.round(it) }
+                            val fit = cutBounds(reference.frames, read.samples.frames, reference.windows, initial) {
+                                analysisContext.ensureActive()
+                            }
+                            android.util.Log.i("GA-DirectAvcStack", "STACK_CUT original=$initial us=${fit.us} " +
+                                "status=${fit.status} low=${fit.low} high=${fit.high} cuts=${fit.counts.joinToString(",")}")
+                            if (coarse != null && fit.us != null) result[file.path] = coarse.copy(
+                                offsetMs = Math.round(fit.us / 1000.0), offsetUs = fit.us.toDouble())
+                        } else if (coarse != null) result[file.path] = coarse
+                    }"""
+    if decoder.count(original) != 1 or decoder.count("private fun cutBounds(") != 0:
+        raise ValueError("Unexpected pinned scorer call; will not modify the sandbox checkout")
+    return decoder.replace(original, replacement, 1) + "\n" + body.strip("\n") + "\n"
+
+
 def stack_control_tags(source):
     anchors = {
         "import androidx.compose.ui.platform.LocalContext":
@@ -1868,6 +1897,8 @@ def prepare_direct_avc(scratch, android=False, stack=False):
         service = decoder.with_name("PlaybackService.kt")
         decoder_source, service_source, source, test = direct_stack_sources(
             kit, decoder.read_text(encoding="utf-8"), service.read_text(encoding="utf-8"), source)
+        if mode == "direct-avc-stack-cut-bounds":
+            decoder_source = stage_cut_bounds_for_stack(kit, decoder_source)
         decoder.write_text(decoder_source, encoding="utf-8")
         service.write_text(service_source, encoding="utf-8")
         mode = os.environ.get("GA_PROBE_MODE")
@@ -1902,8 +1933,13 @@ def prepare_direct_avc(scratch, android=False, stack=False):
         assets = project / "app/src/androidTest/assets/ga-cloud-picture"
         output = assets / "direct-stack"
         output.mkdir()
-        for filename, count in DIRECT_STACK_FIXTURES.items():
-            verified_stack_remux(assets / "hd" / filename, output / filename, count)
+        if mode == "direct-avc-stack-cut-bounds":
+            for clip, fps, *_ in CADENCE_CASES:
+                filename = f"cadence-{clip}.mp4"
+                verified_stack_remux(assets / "hd" / filename, output / filename, HD[2] * fps, fps=fps)
+        else:
+            for filename, count in DIRECT_STACK_FIXTURES.items():
+                verified_stack_remux(assets / "hd" / filename, output / filename, count)
     name = "CloudDirectAvcAndroidTest.kt" if android else "CloudDirectAvcTest.kt"
     for path, body in [(scratch / "direct_avc.c", DIRECT_AVC_SOURCE),
                        (tests / name, source)]:
@@ -2111,7 +2147,29 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
 
 
 def verify_direct_stack(log):
-    stack_ui_receipts(log.read_text(encoding="utf-8").splitlines())
+    lines = log.read_text(encoding="utf-8").splitlines()
+    if os.environ.get("GA_PROBE_MODE") != "direct-avc-stack-cut-bounds":
+        stack_ui_receipts(lines)
+        return
+    _, video_ok, apply_ok = stack_ui_receipts(lines, cut_bounds=True)
+    fits = [dict(token.split("=", 1) for token in line.split()[1:]) for line in lines if line.startswith("STACK_CUT ")]
+    expected = [("0", "0", "original-cadence"), ("4500", "0", "bounded"),
+                ("null", "null", "original-rejection"), ("29500", "20833", "bounded"),
+                ("-12500", "-20833", "bounded")]
+    if (lines.count("STACK_CUT_SEED us=null,60000,-60000,125000,null,null") != 1 or
+            [(r["original"], r["us"], r["status"]) for r in fits] != expected or
+            any(r["cuts"] != "31,34,32" for r in fits if r["status"] == "bounded")):
+        raise ValueError("Missing actual original proposals, P53 cut witnesses, or manual starting values")
+    windows = [dict(token.split("=", 1) for token in l.split()[1:]) for l in lines if l.startswith("STACK_JANK_WINDOW ")]
+    if ([w["phase"] for w in windows] != ["idle", "scan", "post", "settled"] or
+            any(not 0 <= int(w["late"]) <= int(w["frames"]) or int(w["frames"]) < 12 for w in windows)):
+        raise ValueError("Incomplete intended-vsync measurement")
+    quiet = all(int(w["frames"]) >= 90 and 10 * int(w["late"]) <= int(w["frames"]) and
+                int(w["overrunP50Ns"]) <= 0 for w in windows)
+    print(f"STACK_CUT_UI reviewAndApply=true exactHashes=6 unrelatedKept=true "
+          f"videoSteady={video_ok} applyRecovery={apply_ok} quietUi={quiet}", flush=True)
+    if not (video_ok and apply_ok and quiet):
+        raise ValueError("Stack offsets and Apply passed; hosted playback or UI smoothness gate did not")
 
 
 def verify_stack_stale_review(log):
@@ -2168,7 +2226,7 @@ def verify_stack_stale_review(log):
         raise ValueError(f"Playback paused during Quick: {', '.join(interrupted_scans)}")
 
 
-def stack_ui_receipts(lines, action="apply"):
+def stack_ui_receipts(lines, action="apply", cut_bounds=False):
     def receipt(label):
         records = [dict(token.split("=", 1) for token in line.split()[1:])
                    for line in lines if line.startswith(label + " ")]
@@ -2186,6 +2244,11 @@ def stack_ui_receipts(lines, action="apply"):
                      else "null,null,null,125000,null,null",
         "evidence": ",".join(P38_STACK_HASHES),
     }
+    if cut_bounds:
+        assert action == "apply"
+        expected.update(packets="6324", outputs="6324", scored="5760",
+                        proposedUs="0,0,null,20833,-20833", appliedUs="null,0,0,125000,20833,-20833",
+                        evidence=",".join(P52_HASHES[i] for i in (0, 1, 2, 5, 3, 4)))
     if any(result.get(key) != value for key, value in expected.items()):
         raise ValueError("Full six-clip parity, real video, Review, or Apply behavior is missing")
     scanned = int(scan["scanMs"])

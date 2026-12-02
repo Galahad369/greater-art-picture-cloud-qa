@@ -2629,6 +2629,7 @@ class CloudDirectAvcStackTest {
         val surfaceArm = args.getString("gaStackSurfaceArm")
         val staleArm = args.getString("gaStackStaleReview")
         val steadyArm = args.getString("gaStackSteady")
+        val cutUi = args.getString("gaStackCutBounds") == "true"
         val traceStack = args.getString("gaStackTrace") == "true"
         val controls = args.getString("gaStackControls") == "true" || surfaceArm != null
         check(arm == null || arm in setOf("close", "apply"))
@@ -2640,7 +2641,8 @@ class CloudDirectAvcStackTest {
         check(!traceStack || (arm == "apply" && Trace.isEnabled()))
         check(steadyArm == null || (steadyArm in setOf("play", "quick") && arm == null &&
             scanArm == null && !controls && staleArm == null && !traceStack))
-        val measureJank = arm != null || scanArm != null || steadyArm != null
+        check(!cutUi || (arm == null && scanArm == null && steadyArm == null && staleArm == null && !controls && !traceStack))
+        val measureJank = arm != null || scanArm != null || steadyArm != null || cutUi
         val settleMs = if (measureJank) 5_000L else 2_000L
         if (arm != null) Log.i(tag, "STACK_JANK_ARM arm=$arm pid=${Process.myPid()}")
         if (scanArm != null) Log.i(tag, "STACK_SCAN_ARM arm=$scanArm pid=${Process.myPid()}")
@@ -2666,14 +2668,17 @@ class CloudDirectAvcStackTest {
             CloudDirectStackProbe.holdStackScrollVideo = surfaceArm == "hold"
             CloudDirectStackProbe.pathsOnlyReviewControl = staleArm == "paths-only-source"
             if (staleArm != null) CloudDirectStackProbe.reviewApplyObserver = { reviewApply = it }
-            val specs = listOf("reference" to 72_000L, "shift-500ms" to 72_500L, "shift-250ms" to 72_250L,
+            val specs = if (cutUi) listOf(0, 1, 2, 5, 3, 4).map { "cadence-$it" to 72_000L }
+            else listOf("reference" to 72_000L, "shift-500ms" to 72_500L, "shift-250ms" to 72_250L,
                 "unrelated" to 72_000L, "shift-1000ms" to 73_000L, "shift-1500ms" to 73_500L)
             val files = specs.map { (name, ms) -> fixture("$name.mp4", ms) }
             val primary = files.first()
             val companions = files.drop(1)
             val unmatched = files[3]
-            val expected = listOf(500_000.0, 250_000.0, null, 1_000_000.0, 1_500_000.0)
-            val applied = listOf(null, 500_000.0, 250_000.0, 125_000.0, 1_000_000.0, 1_500_000.0)
+            val expected = if (cutUi) listOf(0.0, 0.0, null, 20_833.0, -20_833.0)
+                else listOf(500_000.0, 250_000.0, null, 1_000_000.0, 1_500_000.0)
+            val applied = if (cutUi) listOf(null, 0.0, 0.0, 125_000.0, 20_833.0, -20_833.0)
+                else listOf(null, 500_000.0, 250_000.0, 125_000.0, 1_000_000.0, 1_500_000.0)
             fun offsets() = StackPlayback.state.value.slots.map { it.alignmentOffsetUs }
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 lateinit var window: Window
@@ -2742,10 +2747,15 @@ class CloudDirectAvcStackTest {
                     throw failure
                 }
                 // An unrelated clip must keep an existing, nonzero offset after Apply.
-                onMain { StackPlayback.setOffsets(mapOf(unmatched.path to 125L)) }
-                await("Fixture offset applied and group ready") { offsets()[3] == 125_000.0 && playingAll() }
+                onMain { StackPlayback.setOffsets(if (cutUi)
+                    mapOf(companions[0].path to 60L, companions[1].path to -60L, unmatched.path to 125L)
+                    else mapOf(unmatched.path to 125L)) }
+                val seeded = if (cutUi) listOf(null, 60_000.0, -60_000.0, 125_000.0, null, null)
+                    else listOf(null, null, null, 125_000.0, null, null)
+                await("Fixture offsets applied and group ready") { offsets() == seeded && playingAll() }
                 val original = offsets()
-                check(original == listOf(null, null, null, 125_000.0, null, null))
+                check(original == seeded)
+                if (cutUi) Log.i(tag, "STACK_CUT_SEED us=${original.us()}")
                 val reader = CloudDirectAvcAndroidTest()
                 val deadline = AtomicLong()
                 val reads = mutableListOf<CloudDirectAvcAndroidTest.Read>()
@@ -2794,11 +2804,12 @@ class CloudDirectAvcStackTest {
                             if (controls) nativeTake.set(0)
                         }
                     }
-                    check(input.packets == (if (index == 0) 594 else 882))
-                    check(input.output == input.packets && input.raw == (if (index == 0) 576 else 864))
+                    val mixed30 = cutUi && index >= 2
+                    check(input.packets == (if (index == 0) 594 else if (mixed30) 1212 else 882))
+                    check(input.output == input.packets && input.raw == (if (index == 0) 576 else if (mixed30) 1080 else 864))
                     if (index == 0) {
                         check(input.packetHash == "fa939a4df5447e05ed289c8559ed3d0063c66a6ee52b3bdf73e9554c236fc858")
-                        check(input.rawHash == "12ac141396adb719a787945a5209478471a5ffb5718f8b832adb4d7be8e6e8e3")
+                        if (!cutUi) check(input.rawHash == "12ac141396adb719a787945a5209478471a5ffb5718f8b832adb4d7be8e6e8e3")
                     }
                     reads += input
                     hashes += reader.selectedHash(windows, input.frames)
@@ -2918,6 +2929,15 @@ class CloudDirectAvcStackTest {
                             compose.onNodeWithTag("STACK_ALIGNMENT_REASON_${file.path}")
                                 .performScrollTo().assertIsDisplayed()
                                 .assertTextContains("Kept unchanged · Could not establish one consistent picture offset.")
+                        } else if (cutUi) {
+                            val transition = when (file.path) {
+                                companions[0].path -> "+60 → +0"
+                                companions[1].path -> "-60 → +0"
+                                companions[3].path -> "+0 → +20.833"
+                                companions[4].path -> "+0 → -20.833"
+                                else -> error("Unexpected review row")
+                            }
+                            timing.assertTextContains("Current → proposed: $transition ms")
                         } else timing.assertTextContains("Current → proposed: +0 → +${(value / 1_000).toInt()} ms")
                     }
                     check(offsets() == original && playingAll())
