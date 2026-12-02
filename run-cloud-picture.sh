@@ -48,6 +48,7 @@ case "$mode" in
   direct-avc-stack-review) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-trace) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-steady) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  optimized-stack-play) fixture_options=(); worker_load=off ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -60,7 +61,7 @@ esac
 sha=$(git -C "$source_root" rev-parse HEAD)
 [[ $sha == "${GA_PROBE_SOURCE:?}" ]]
 [[ -z $(git -C "$source_root" status --porcelain) ]]
-printf 'PROBE_SOURCE=%s (diagnostic debug APKs only)\n' "$sha"
+printf 'PROBE_SOURCE=%s mode=%s (synthetic QA only)\n' "$sha" "$mode"
 free_kib=$(df -Pk "${RUNNER_TEMP:?}" | awk 'NR == 2 { print $4 }')
 if (( free_kib < 6 * 1024 * 1024 )); then
   echo "Less than 6 GiB for SDK, debug build and generated fixtures." >&2
@@ -197,6 +198,30 @@ df -h "${RUNNER_TEMP:?}"
 scratch=$(mktemp -d "$RUNNER_TEMP/ga-picture.XXXXXXXX")
 export ANDROID_AVD_HOME="$scratch/avd"
 mkdir -p "$ANDROID_AVD_HOME"
+if [[ $mode == optimized-stack-play ]]; then
+  # Disposable release-variant control, without instrumentation or owner keys.
+  (( free_kib >= 10 * 1024 * 1024 ))
+  mem_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  (( mem_kib >= 6 * 1024 * 1024 ))
+  for var in ANDROID_RELEASE_KEYSTORE ANDROID_RELEASE_STORE_PASSWORD ANDROID_RELEASE_KEY_ALIAS ANDROID_RELEASE_KEY_PASSWORD; do
+    [[ -z ${!var:-} ]]
+  done
+  python3 -B "$kit/make_fixtures.py" --prepare-optimized-play "$scratch"
+  keytool -genkeypair -storetype PKCS12 -keystore "$scratch/cloud-test.p12" -alias synthetic \
+    -storepass synthetic-only -keypass synthetic-only -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=Hosted synthetic playback test'
+  (cd "$android_project" && ANDROID_RELEASE_KEYSTORE="$scratch/cloud-test.p12" ANDROID_RELEASE_STORE_PASSWORD=synthetic-only \
+    ANDROID_RELEASE_KEY_ALIAS=synthetic ANDROID_RELEASE_KEY_PASSWORD=synthetic-only bash ./gradlew :app:assembleRelease --no-daemon)
+  apk="$android_project/app/build/outputs/apk/release/app-release.apk"
+  test -s "$android_project/app/build/outputs/mapping/release/mapping.txt"
+  bt=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+  "$bt/aapt" dump badging "$apk" >"$scratch/optimized-badging"
+  grep -E "^package: name='com.local.listentomusic' versionCode='392' versionName='1.22.71'" "$scratch/optimized-badging"
+  if grep -q '^application-debuggable' "$scratch/optimized-badging"; then exit 6; fi
+  "$bt/apksigner" verify --print-certs "$apk" >"$scratch/optimized-signing"
+  cert=$(keytool -exportcert -alias synthetic -keystore "$scratch/cloud-test.p12" -storepass synthetic-only | sha256sum | awk '{print $1}')
+  grep -Fqx "Signer #1 certificate SHA-256 digest: $cert" "$scratch/optimized-signing"
+  printf 'OPT_BINARY r8=true debuggable=false ephemeralTestSigner=true sha256=%s\n' "$(sha256sum "$apk" | cut -d' ' -f1)"
+else
 test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
 test_source="$android_project/app/src/androidTest/java/com/local/listentomusic/playback/CloudPictureProbeTest.kt"
 [[ ! -e "$test_assets" && ! -e "$test_source" ]]
@@ -327,6 +352,7 @@ sha256sum "$test_assets/"*.mp4
   bash ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
 )
 sha256sum "$apk" "$test_apk"
+fi
 
 if [[ ! -f "$sdk/system-images/android-36/google_apis/x86_64/package.xml" ]]; then
   "$sdkmanager" --install "$image"
@@ -372,6 +398,23 @@ done
 [[ $("$adb" -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r') == 36 ]]
 [[ $("$adb" -s "$serial" shell getprop ro.product.cpu.abi | tr -d '\r') == x86_64 ]]
 "$adb" -s "$serial" install "$apk"
+if [[ $mode == optimized-stack-play ]]; then
+  pkg=com.local.listentomusic
+  installed=$("$adb" -s "$serial" shell pm path "$pkg" | tr -d '\r' | sed -n 's/^package://p')
+  [[ "$installed" == /data/app/*/base.apk && "$installed" != *$'\n'* ]]
+  expected=$(sha256sum "$apk" | awk '{print $1}')
+  actual=$("$adb" -s "$serial" shell sha256sum "$installed" | awk '{print $1}')
+  [[ "$expected" == "$actual" ]]
+  printf 'OPT_INSTALLED package=%s sha256=%s exact=true\n' "$pkg" "$actual"
+  "$adb" -s "$serial" shell input keyevent KEYCODE_WAKEUP
+  "$adb" -s "$serial" shell wm dismiss-keyguard
+  "$adb" -s "$serial" shell pm revoke "$pkg" android.permission.POST_NOTIFICATIONS
+  for flag in user-set user-fixed; do
+    "$adb" -s "$serial" shell pm set-permission-flags "$pkg" android.permission.POST_NOTIFICATIONS "$flag"
+  done
+  python3 -u -B "$kit/make_fixtures.py" --run-optimized-play "$adb" "$serial" "$scratch"
+  exit 0
+fi
 "$adb" -s "$serial" install "$test_apk"
 
 run_test() {

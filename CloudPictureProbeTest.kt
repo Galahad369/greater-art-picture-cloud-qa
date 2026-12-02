@@ -3671,3 +3671,202 @@ class CloudDirectAvcStackTest {
     }
 }
 GA_DIRECT_AVC_STACK_TEST_END */
+
+/* GA_OPTIMIZED_PLAY_BEGIN
+package com.local.listentomusic.playback
+
+import android.content.ContentValues
+import android.content.pm.ApplicationInfo
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Log
+import android.view.FrameMetrics
+import android.view.Window
+import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import com.local.listentomusic.BuildConfig
+import com.local.listentomusic.MainActivity
+import com.local.listentomusic.MainViewModel
+import com.local.listentomusic.data.AppBackgroundMode
+import com.local.listentomusic.data.AppLanguage
+import com.local.listentomusic.data.AppPreferences
+import com.local.listentomusic.data.BackgroundScaleMode
+import com.local.listentomusic.data.FloatingWindowMode
+import com.local.listentomusic.model.MediaFile
+import com.local.listentomusic.model.MediaKind
+import com.local.listentomusic.ui.components.VideoSurfaceOwner
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+
+@androidx.annotation.OptIn(UnstableApi::class)
+internal object CloudOptimizedPlay {
+    var primary: ExoPlayer? = null
+    var stackVisible = false
+    val scans = AtomicInteger()
+    private val previousFrame = AtomicLong()
+    private val gaps = AtomicInteger()
+    fun rendered() {
+        val now = SystemClock.elapsedRealtime()
+        val previous = previousFrame.getAndSet(now)
+        if (previous > 0 && now - previous > 250) gaps.incrementAndGet()
+    }
+    private data class Sample(val time: Long, val pos: Long, val rendered: Int, val drops: Int,
+        val gaps: Int, val buffer: Int, val pause: Int, val missing: Int)
+    private data class Timing(val intended: Long, val deadline: Long, val overrun: Long)
+    private const val TAG = "GA-OptStack"
+
+    fun start(activity: MainActivity, model: MainViewModel) {
+        activity.lifecycleScope.launch {
+            try {
+                check(!BuildConfig.DEBUG && (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0 &&
+                    Build.VERSION.SDK_INT == 36 && Build.SUPPORTED_ABIS.first() == "x86_64" &&
+                    Build.HARDWARE == "ranchu") { "wrong test environment" }
+                val prefs = AppPreferences(activity)
+                prefs.setAppLanguage(AppLanguage.ENGLISH)
+                prefs.setBackgroundMode(AppBackgroundMode.CURRENT_VIDEO)
+                prefs.setBackgroundScaleMode(BackgroundScaleMode.CROP)
+                prefs.setResumePlayback(false)
+                prefs.setAutoPictureInPicture(false)
+                prefs.setFloatingWindowMode(FloatingWindowMode.NONE)
+                val files = withContext(Dispatchers.IO) { (0..5).map { importSource(activity, it) } }
+                Log.i(TAG, "OPT_READY sources=6 width=1920 height=1080 rates=30,24,24,24,24,24")
+                withTimeout(65_000) {
+                    while (!stackVisible || primary == null || StackPlayback.startCommand == null ||
+                        !activity.window.decorView.hasWindowFocus() ||
+                        model.settings.value.backgroundMode != AppBackgroundMode.CURRENT_VIDEO) delay(70)
+                }
+                val player = requireNotNull(primary)
+                check(StackPlayback.start(files))
+                StackPlayback.setLoop(true)
+                fun ready(): Boolean {
+                    val s = StackPlayback.state.value
+                    val lease = VideoSurfaceOwner.state.value
+                    return stackVisible && s.runningTracks == 6 && s.slots.none { it.error != null || it.muted } &&
+                        !s.synchronizing && s.primaryPath == files.first().path && player.isPlaying &&
+                        player.currentMediaItem?.mediaId == files.first().path && lease.owner == "BACKGROUND" && lease.firstFrame
+                }
+                withTimeout(30_000) { while (!ready()) delay(50) }
+                StackPlayback.setOffsets(mapOf(files[1].path to 60L, files[2].path to -60L, files[4].path to 125L, files[5].path to -75L))
+                val offsets = listOf(null, 60_000.0, -60_000.0, null, 125_000.0, -75_000.0)
+                fun seeded() = StackPlayback.state.value.slots.map { it.alignmentOffsetUs } == offsets
+                withTimeout(20_000) { while (!ready() || !seeded()) delay(50) }
+                Log.i(TAG, "OPT_PLAY voices=6 playing=true offsetsSeeded=true warmMs=30000")
+                delay(30_000)
+                val seekAt = SystemClock.elapsedRealtime()
+                StackPlayback.seek(1_000)
+                withTimeout(15_000) { while (!ready() || player.currentPosition !in 900L..4_000L || previousFrame.get() <= seekAt) delay(50) }
+                val window = activity.window
+                val lease = VideoSurfaceOwner.state.value.generation
+                val hz = requireNotNull(window.decorView.display).refreshRate
+                var buffer = 0
+                var pause = 0
+                var errors = 0
+                val listener = object : Player.Listener {
+                    override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_BUFFERING) buffer++ }
+                    override fun onIsPlayingChanged(isPlaying: Boolean) { if (!isPlaying) pause++ }
+                    override fun onPlayerError(error: PlaybackException) { errors++ }
+                }
+                val worker = HandlerThread("ga-opt-window").apply { start() }
+                val metrics = ArrayList<Timing>()
+                val missing = AtomicInteger()
+                val observer = Window.OnFrameMetricsAvailableListener { _, frame, lost ->
+                    missing.addAndGet(lost)
+                    val deadline = frame.getMetric(FrameMetrics.DEADLINE)
+                    val total = frame.getMetric(FrameMetrics.TOTAL_DURATION)
+                    if (deadline > 0 && total >= 0 && frame.getMetric(FrameMetrics.FIRST_DRAW_FRAME) == 0L) {
+                        synchronized(metrics) { if (metrics.size < 4000) metrics.add(Timing(
+                            frame.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP), deadline, total - deadline)) }
+                    }
+                }
+                suspend fun at(target: Long): Sample {
+                    withTimeout(14_000) {
+                        while (player.currentPosition < target) delay((target - player.currentPosition - 18).coerceIn(2, 5_000))
+                    }
+                    val vf = requireNotNull(player.videoFormat)
+                    check(ready() && seeded() && errors == 0 && scans.get() == 0 && !StackAlignmentController.state.value.running &&
+                        activity.window.decorView.hasWindowFocus() && lease == VideoSurfaceOwner.state.value.generation &&
+                        hz == requireNotNull(window.decorView.display).refreshRate && vf.width == 1920 && vf.height == 1080 &&
+                        kotlin.math.abs(vf.frameRate - 30f) < 0.2f && player.playbackParameters.speed == 1f) { "scene changed" }
+                    val c = requireNotNull(player.videoDecoderCounters)
+                    c.ensureUpdated()
+                    return Sample(System.nanoTime(), player.currentPosition, c.renderedOutputBufferCount,
+                        c.droppedBufferCount, gaps.get(), buffer, pause, missing.get())
+                }
+                player.addListener(listener)
+                window.addOnFrameMetricsAvailableListener(observer, Handler(worker.looper))
+                try {
+                    val start = at(10_000)
+                    val middle = at(15_000)
+                    val end = at(20_000)
+                    delay(500)
+                    val rows = synchronized(metrics) { metrics.toList() }
+                    check(rows.size < 4000)
+                    listOf(start to middle, middle to end).forEachIndexed { i, (a, b) ->
+                        val frames = rows.filter { it.intended >= a.time && it.intended < b.time }
+                        check(frames.isNotEmpty()) { "no window frame timing" }
+                        fun pct(values: List<Long>, p: Int) = values.sorted()[(values.size * p + 99) / 100 - 1]
+                        val over = frames.map { it.overrun }
+                        Log.i(TAG, "OPT_WINDOW i=$i from=${a.pos} to=${b.pos} ms=${(b.time-a.time)/1_000_000} hz=$hz " +
+                            "render=${b.rendered-a.rendered} drops=${b.drops-a.drops} gaps=${b.gaps-a.gaps} buffer=${b.buffer-a.buffer} " +
+                            "pause=${b.pause-a.pause} missing=${b.missing-a.missing} frames=${frames.size} late=${over.count { it >= 0 }} " +
+                            "p50=${pct(over,50)} p95=${pct(over,95)} budget=${pct(frames.map { it.deadline },50)}")
+                    }
+                    Log.i(TAG, "OPT_DONE voices=6 scans=${scans.get()} geometry=1920x1080 nativeFps=30 speed=1 focus=stack")
+                } finally {
+                    window.removeOnFrameMetricsAvailableListener(observer)
+                    player.removeListener(listener)
+                    worker.quitSafely()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "OPT_ERROR " + e.javaClass.simpleName + " " + e.message?.take(170))
+            }
+        }
+    }
+
+    private fun importSource(a: MainActivity, i: Int): MediaFile {
+        val name = "editmix-3-$i.mp4"
+        val store = a.contentResolver
+        val uri = requireNotNull(store.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/GaCloudOptimized")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }))
+        val expected = MessageDigest.getInstance("SHA-256")
+        val size = DigestInputStream(a.assets.open("ga-opt-play/$name"), expected).use { input ->
+            requireNotNull(store.openOutputStream(uri)).use { input.copyTo(it) }
+        }
+        check(size > 0 && store.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1)
+        val actual = MessageDigest.getInstance("SHA-256")
+        DigestInputStream(requireNotNull(store.openInputStream(uri)), actual).use { s ->
+            val bytes = ByteArray(65536)
+            while (s.read(bytes) >= 0) { }
+        }
+        check(expected.digest().contentEquals(actual.digest()))
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(a, uri, null)
+            val f = (0 until extractor.trackCount).map(extractor::getTrackFormat).single { it.getString(MediaFormat.KEY_MIME) == "video/avc" }
+            check(f.getInteger(MediaFormat.KEY_WIDTH) == 1920 && f.getInteger(MediaFormat.KEY_HEIGHT) == 1080 &&
+                f.getLong(MediaFormat.KEY_DURATION) == 72_000_000L && f.getInteger(MediaFormat.KEY_FRAME_RATE) == (if (i == 0) 30 else 24))
+        } finally { extractor.release() }
+        return MediaFile(uri.toString(), name, 72_000L, size, System.currentTimeMillis(), MediaKind.VIDEO)
+    }
+}
+GA_OPTIMIZED_PLAY_END */

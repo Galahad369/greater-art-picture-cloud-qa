@@ -3329,6 +3329,159 @@ def verify_review_receipt(path, phase):
     print(f"REVIEW_FRESHNESS_{phase.upper()}=QUALIFIED")
 
 
+def stage_optimized_source(module, payload):
+    root = module / "src/main/java/com/local/listentomusic"
+    observer = "com.local.listentomusic.playback.CloudOptimizedPlay"
+    def once(rel, old, new):
+        file = root / rel
+        data = file.read_text(encoding="utf-8")
+        if data.count(old) != 1:
+            raise ValueError(f"Observer anchor changed: {rel}")
+        file.write_text(data.replace(old, new), encoding="utf-8")
+    anchor = "        val root = findViewById<View>(android.R.id.content)"
+    once("MainActivity.kt", anchor, f"        {observer}.start(this, viewModel)\n" + anchor)
+    anchor = "    val stackPage = screen == Screen.LIBRARY && libraryPager.currentPage == 0"
+    once("ui/GreaterArtApp.kt", anchor, anchor + f"\n    LaunchedEffect(stackPage) {{ {observer}.stackVisible = stackPage }}")
+    anchor = "        player.setVideoFrameMetadataListener(com.local.listentomusic.ambient.FrameAmbientPlayback)"
+    once("playback/PlaybackService.kt", anchor, """        CloudOptimizedPlay.primary = player
+        player.setVideoFrameMetadataListener { pts, release, format, media ->
+            com.local.listentomusic.ambient.FrameAmbientPlayback.onVideoFrameAboutToBeRendered(pts, release, format, media)
+            CloudOptimizedPlay.rendered()
+        }""")
+    anchor = "): Result = withContext(Dispatchers.Default) {"
+    once("playback/StackPictureAlign.kt", anchor, anchor + "\n        CloudOptimizedPlay.scans.incrementAndGet()")
+    with (root / "playback/CloudOptimizedPlay.kt").open("x", encoding="utf-8") as output:
+        output.write(payload)
+
+
+def prepare_optimized_play(scratch):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise ValueError("Synthetic optimized build requires the disposable standard hosted runner")
+    root = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "greater-art-source"
+    module = root / "greater-art/app"
+    kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
+    begin, end = "/* GA_OPTIMIZED_PLAY_BEGIN\n", "\nGA_OPTIMIZED_PLAY_END */"
+    if kit.count(begin) != 1 or kit.count(end) != 1:
+        raise ValueError("Missing unique optimized observer")
+    stage_optimized_source(module, kit.split(begin)[1].split(end)[0] + "\n")
+    stage = scratch / "opt-holdout"
+    stage.mkdir()
+    assets = module / "src/main/assets/ga-opt-play"
+    assets.mkdir(parents=True, exist_ok=False)
+    generate_edit_mix(stage, holdout=True)
+    for i in range(6):
+        name, fps = f"editmix-3-{i}.mp4", 30 if i == 0 else 24
+        verified_stack_remux(stage / name, assets / name, 72 * fps, fps)
+    prefix = "greater-art/app/src/main/"
+    kotlin = prefix + "java/com/local/listentomusic/"
+    allowed = {kotlin + f for f in ("MainActivity.kt", "ui/GreaterArtApp.kt", "playback/PlaybackService.kt",
+              "playback/StackPictureAlign.kt", "playback/CloudOptimizedPlay.kt")}
+    allowed.update(prefix + f"assets/ga-opt-play/editmix-3-{i}.mp4" for i in range(6))
+    changed = subprocess.check_output(["git", "-C", root, "status", "--porcelain", "--untracked-files=all"], text=True)
+    if {row[3:] for row in changed.splitlines()} != allowed:
+        raise ValueError("The disposable source differs outside the observation hooks and generated fixtures")
+
+
+def check_optimized_play(lines):
+    def records(tag):
+        return [dict(token.split("=", 1) for token in row.split()[1:]) for row in lines if row.startswith(tag + " ")]
+    ready, = records("OPT_READY")
+    play, = records("OPT_PLAY")
+    done, = records("OPT_DONE")
+    if (ready != dict(sources="6", width="1920", height="1080", rates="30,24,24,24,24,24") or
+            play != dict(voices="6", playing="true", offsetsSeeded="true", warmMs="30000") or
+            done != dict(voices="6", scans="0", geometry="1920x1080", nativeFps="30", speed="1", focus="stack")):
+        raise ValueError("Missing optimized native Stack control evidence")
+    windows = records("OPT_WINDOW")
+    if len(windows) != 2 or windows[0]["to"] != windows[1]["from"] or windows[0]["hz"] != windows[1]["hz"]:
+        raise ValueError("The two fixed windows must be adjacent on the same display")
+    passed = True
+    for i, w in enumerate(windows):
+        start, end, ms, frames, late, render, drops, p50, p95, budget = (
+            int(w[key]) for key in ("from", "to", "ms", "frames", "late", "render", "drops", "p50", "p95", "budget"))
+        hz = float(w["hz"])
+        if (int(w["i"]) != i or abs(start - (10000 + 5000*i)) > 250 or abs(end - (15000 + 5000*i)) > 250 or
+                abs(ms - 5000) > 250 or frames < 12 or not 0 <= late <= frames or not 30 <= hz <= 240 or
+                min(render, drops, int(w["missing"]), int(w["pause"]), int(w["buffer"]), int(w["gaps"])) < 0 or
+                p50 > p95 or budget <= 0):
+            raise ValueError("Invalid optimized fixed-scene receipt")
+        video = (ms*9 <= (end-start)*10 <= ms*11 and render*1000 >= 28*ms and drops*20 <= render+drops and
+                 all(int(w[k]) == 0 for k in ("gaps", "pause", "buffer")))
+        quiet = (frames >= 90 and int(w["missing"]) == 0 and late*10 <= frames and p50 <= 0 and abs(budget-1e9/hz) <= 2e6)
+        print(f"OPT_RESULT window={i+1} nativeVideo={video} quietUI={quiet} rendered={render} dropped={drops} "
+              f"late={late}/{frames} p50Ms={p50/1e6:.2f} p95Ms={p95/1e6:.2f}", flush=True)
+        passed &= video and quiet
+    if not passed:
+        raise ValueError("No quiet optimized playback baseline. Do not attribute this result to the picture scan.")
+
+
+def run_optimized_play(adb_and_serial):
+    import queue
+    import threading
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or adb_and_serial[1] != "emulator-5554":
+        raise ValueError("Only the hosted synthetic guest is in scope")
+    adb = [adb_and_serial[0], "-s", adb_and_serial[1]]
+    pkg = "com.local.listentomusic"
+    def call(*args):
+        return subprocess.check_output([*adb, *args], timeout=18, text=True)
+    call("logcat", "-c")
+    stream = subprocess.Popen([*adb, "logcat", "-v", "raw", "-s", "GA-OptStack:I"], stdout=subprocess.PIPE, text=True)
+    inbox = queue.Queue()
+    def drain():
+        for row in stream.stdout:
+            inbox.put(row.strip())
+        inbox.put(None)
+    threading.Thread(target=drain, daemon=True).start()
+    try:
+        call("shell", "am", "start", "-W", "-n", pkg + "/.MainActivity")
+        lines = []
+        deadline = time.monotonic() + 150
+        tapped = False
+        while True:
+            try:
+                row = inbox.get(timeout=max(.1, deadline-time.monotonic()))
+            except queue.Empty:
+                raise ValueError("No complete observation from the hosted guest") from None
+            if row is None or time.monotonic() > deadline:
+                raise ValueError("Hosted Android observation ended before its receipt")
+            if not row.startswith("OPT_"):
+                continue
+            print(row, flush=True)
+            lines.append(row)
+            if row.startswith("OPT_ERROR"):
+                raise ValueError("Android observer did not finish")
+            if row.startswith("OPT_READY"):
+                if tapped:
+                    raise ValueError("Activity restarted during the experiment")
+                route = "/data/local/tmp/ga-opt-stack-ui.xml"
+                for _ in range(3):
+                    call("shell", "uiautomator", "dump", "--compressed", route)
+                    document = ET.fromstring(call("exec-out", "cat", route))
+                    nodes = [n for n in document.iter("node") if n.get("package") == pkg and n.get("content-desc") == "Stack"]
+                    if len(nodes) == 1:
+                        break
+                    time.sleep(.5)
+                else:
+                    raise ValueError("The actual Stack tab was not exposed")
+                bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", nodes[0].get("bounds", ""))
+                if not bounds:
+                    raise ValueError("Stack tab had no touch bounds")
+                x,y,r,b = map(int, bounds.groups())
+                if r <= x or b <= y:
+                    raise ValueError("Stack tab has an empty touch target")
+                call("shell", "input", "tap", str((x+r)//2), str((y+b)//2))
+                tapped = True
+                print("OPT_EXTERNAL_TAP target=Stack count=1 subsequentInput=none", flush=True)
+            if row.startswith("OPT_DONE"):
+                if not tapped:
+                    raise ValueError("Stack did not open through its normal tab")
+                check_optimized_play(lines)
+                return
+    finally:
+        stream.terminate()
+        stream.wait(timeout=5)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="New fixture directory or existing benchmark log")
@@ -3346,6 +3499,8 @@ def main():
     parser.add_argument("--prepare-review", action="store_true", help="Stage the pinned synthetic Apply test and patch")
     parser.add_argument("--verify-review-receipt", choices=["baseline", "candidate"], help="Require the intended red or green Apply test")
     parser.add_argument("--prepare-stack-flow", action="store_true", help="Stage the real Stack flow and generated fixtures")
+    parser.add_argument("--prepare-optimized-play", action="store_true", help="Stage the isolated R8 no-driver Stack control")
+    parser.add_argument("--run-optimized-play", nargs=2, metavar=("ADB", "SERIAL"), help="Measure two untouched live Stack windows")
     parser.add_argument("--verify-stack-flow", choices=["baseline", "candidate"], help="Require actual native Stack receipt")
     parser.add_argument("--prepare-wider-flow", action="store_true", help="Stage a real Quick deadline and user Wider retry")
     parser.add_argument("--verify-wider-flow", action="store_true", help="Compare real Stack UI receipts with and without reuse")
@@ -3386,6 +3541,12 @@ def main():
     parser.add_argument("--compare-image-surface", choices=["matched", "conflicting"], help="Compare equal-frame ImageReader evidence")
     parser.add_argument("--surface-pairs", type=int, choices=[1, 2], default=1, help="Cold comparison pairs expected for this case")
     args = parser.parse_args()
+    if args.prepare_optimized_play:
+        prepare_optimized_play(args.directory)
+        return
+    if args.run_optimized_play:
+        run_optimized_play(args.run_optimized_play)
+        return
     if args.verify_wider_partial:
         verify_wider_partial(args.directory)
         return
