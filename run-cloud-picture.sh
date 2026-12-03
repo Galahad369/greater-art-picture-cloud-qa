@@ -20,6 +20,13 @@ test_apk="$android_project/app/build/outputs/apk/androidTest/debug/app-debug-and
 component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
+cold_cost=false
+if [[ $mode == direct-avc-stack-cold-cost ]]; then
+  cold_cost=true
+  # All existing staging and grading must use the selected-file recipe, including child processes.
+  mode=direct-avc-stack-uri
+  export GA_PROBE_MODE="$mode"
+fi
 placements=(middle edge)
 if [[ $mode == direct-avc-stack-edge-observer ]]; then
   # P64 already measured the middle. Reuse its exact setup but only repeat the broken edge observer.
@@ -380,6 +387,7 @@ if [[ $direct_android != off ]]; then
   direct_stage=--prepare-direct-avc-android
   if [[ $direct_android == stack-ui ]]; then direct_stage=--prepare-direct-avc-stack; fi
   python3 -B "$kit/make_fixtures.py" "$direct_stage" "$scratch"
+  if [[ $cold_cost == true ]]; then python3 -B "$kit/make_fixtures.py" --cold-cost-stage "$scratch"; fi
   if [[ $direct_android == stack-ui ]]; then
     service='greater-art/app/src/main/java/com/local/listentomusic/playback/PlaybackService.kt'
     controller='greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt'
@@ -467,7 +475,7 @@ sha256sum "$test_assets/"*.mp4
   bash ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
 )
 sha256sum "$apk" "$test_apk"
-if [[ ${GA_PROBE_MODE:-} == direct-avc-stack-edge-observer ]]; then
+if [[ ${GA_PROBE_MODE:-} == direct-avc-stack-edge-observer || $cold_cost == true ]]; then
   python3 -B "$kit/make_fixtures.py" --verify-edge-apk "$test_apk"
 fi
 if [[ $descriptor == true ]]; then
@@ -630,6 +638,16 @@ if [[ $direct_android != off ]]; then
       "$adb" -s "$serial" shell "test ! -e '$guest'"
       python3 -B "$kit/make_fixtures.py" --verify-direct-avc-stack "$scratch/boundary-pair.log"
       [[ $suite_ok == true ]]
+      exit 0
+    elif [[ $cold_cost == true ]]; then
+      "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+      test_ok=true
+      run_test stack-cold-cost 'OK (1 test)' -e class "$flow" -e gaStackSoftMatch true -e gaStackUri true || test_ok=false
+      "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' | tee "$scratch/direct-stack.log"
+      "$adb" -s "$serial" shell "test ! -e '$guest'"
+      python3 -B "$kit/make_fixtures.py" --cold-cost-report "$scratch/direct-stack.log"
+      [[ $test_ok == true ]]
+      python3 -B "$kit/make_fixtures.py" --verify-direct-avc-stack "$scratch/direct-stack.log"
       exit 0
     elif [[ $descriptor == true ]]; then
       run_stack stack-selected-uri -e gaStackSoftMatch true -e gaStackUri true

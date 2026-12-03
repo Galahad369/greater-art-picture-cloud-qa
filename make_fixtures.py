@@ -2894,6 +2894,124 @@ def luma_screen(scratch, phase):
     if gain<.2: raise ValueError("Less than 20 percent native acquisition improvement; do not promote")
 
 
+def cold_cost_sources(bridge, test, kit):
+    def once(text, before, after):
+        if text.count(before) != 1:
+            raise ValueError("Cold-cost observer does not match the pinned UI or reader: " + before[:70])
+        return text.replace(before, after, 1)
+    entry = "                    val bytes = readSlice(asset.parcelFileDescriptor.fd,"
+    bridge = once(bridge, entry, """                    val tid = android.os.Process.myTid()
+                    val sched = java.io.File("/proc/thread-self/schedstat")
+                    fun waitNs(): Long? = try {
+                        sched.readText().trim().split(Regex("\\\\s+")).getOrNull(1)?.toLongOrNull()
+                    } catch (_: java.io.IOException) { null } catch (_: SecurityException) { null }
+                    val outerStart = System.nanoTime()
+                    val wait0 = waitNs()
+                    val cpu0 = android.os.SystemClock.currentThreadTimeMillis()
+                    val wall0 = System.nanoTime()
+""" + entry)
+    end = "                    currentCoroutineContext().ensureActive()"
+    bridge = once(bridge, end, """                    val wall1 = System.nanoTime()
+                    val cpuMs = android.os.SystemClock.currentThreadTimeMillis() - cpu0
+                    val wait1 = waitNs()
+                    val bound = wall0 - outerStart + (System.nanoTime() - wall1)
+                    val wait = if (wait0 != null && wait1 != null && wait1 >= wait0) wait1 - wait0 else -1L
+                    android.util.Log.i("GA-DirectAvcStack", "STACK_COST_CLOCK tid=$tid start=$wall0 end=$wall1 " +
+                        "cpuMs=$cpuMs waitNs=$wait boundNs=$bound ok=${bytes != null} nice=${android.os.Process.getThreadPriority(tid)}")
+""" + end)
+    anchor = "                    hashes += reader.selectedHash(windows, input.frames)"
+    test = once(test, anchor, anchor + """
+                    Log.i(tag, "STACK_COST_STAGE slot=$index outerNs=${input.nativeNs} seekNs=${input.seekNs} " +
+                        "demuxNs=${input.demuxNs} decodeNs=${input.decodeNs} gridNs=${input.lumaNs} " +
+                        "shapeNs=${input.sampleNs} packets=${input.packets} outputs=${input.output} " +
+                        "grids=${input.raw} hash=${hashes.last()}")
+""".rstrip())
+    review = "                    val reviewMs = SystemClock.elapsedRealtime() - tap"
+    test = once(test, review, review + '\n                    Log.i(tag, "STACK_COST_REVIEW tapToReviewMs=$reviewMs proposedUs=${proposed.us()}")')
+    start_tap = '                    if (traceStack) Trace.beginAsyncSection("GA_STACK_SCAN", 2)\n                    align.performClick()'
+    test = once(test, start_tap, start_tap.replace("align.performClick()", "align.assertIsDisplayed().performTouchInput { click() }"))
+    show = '                    compose.onNodeWithText("Review offsets").performClick()'
+    test = once(test, show, show.replace('.performClick()', '.assertIsDisplayed().performTouchInput { click() }'))
+    sheet = '                    val reviewList = compose.onNodeWithTag("STACK_ALIGNMENT_REVIEW_LIST").assertIsDisplayed()'
+    test = once(test, sheet, sheet + '\n                    Log.i(tag, "STACK_COST_SHEET fromAlignMs=${SystemClock.elapsedRealtime() - tap}")')
+    committed = "                    check(offsets() == expectedOffsets && StackPlayback.state.value.slots.all { it.alignmentScale == 1.0 })"
+    test = once(test, committed, committed + '\n                    Log.i(tag, "STACK_COST_APPLY fromTapMs=$resumeMs actualUs=${offsets().us()}")')
+    test = once(test, 'import androidx.compose.ui.test.assertIsDisplayed',
+                'import androidx.compose.ui.test.isDisplayed\nimport androidx.compose.ui.test.assertIsDisplayed')
+    start = "                    for ((file, value) in companions.zip(expected)) {"
+    stop = "                    check(offsets() == original && playingAll())"
+    if test.count(start) != 1:
+        raise ValueError("Cold test must start with the original Review scroll driver")
+    a = test.index(start)
+    test = test[:a] + direct_avc_payload(kit, "URI_USER_REVIEW") + test[test.index(stop, a):]
+    test = once(test, "                    action.performClick()",
+                "                    action.assertIsDisplayed().performTouchInput { click() }")
+    return bridge, test
+
+
+def cold_cost_stage(scratch):
+    if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GA_PROBE_MODE") != "direct-avc-stack-uri"
+            or not scratch.resolve().is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())):
+        raise ValueError("Cold-cost instrumentation belongs only in the disposable selected-file build")
+    src = Path(os.environ["GITHUB_WORKSPACE"]) / "greater-art-source/greater-art/app/src"
+    package = "java/com/local/listentomusic/playback"
+    bridge = src / "debug" / package / "CloudUriAvc.kt"
+    test = src / "androidTest" / package / "CloudDirectAvcStackTest.kt"
+    if (scratch / "direct_uri.c").read_text() != descriptor_avc_source():
+        raise ValueError("The native decoder or descriptor implementation changed")
+    kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
+    sources = cold_cost_sources(bridge.read_text(), test.read_text(), kit)
+    for path, body in zip((bridge, test), sources, strict=True):
+        path.write_text(body, encoding="utf-8")
+
+
+def cold_cost_report(lines):
+    seed = [i for i,line in enumerate(lines) if line.startswith("STACK_FADE_SEED ")]
+    scans = [i for i,line in enumerate(lines) if line.startswith("STACK_AVC_SCAN ")]
+    if len(seed) != 1 or len(scans) != 1 or seed[0] >= scans[0]:
+        raise ValueError("No unique live cold-scan interval")
+    def fields(line):
+        return dict(t.split("=",1) for t in line.split()[1:])
+    segment = [l for l in lines[seed[0]+1:scans[0]] if l.startswith(
+        ("STACK_COST_CLOCK ", "STACK_URI_SOURCE ", "STACK_COST_STAGE "))]
+    if [l.split()[0] for l in segment] != ["STACK_COST_CLOCK","STACK_URI_SOURCE","STACK_COST_STAGE"]*6:
+        raise ValueError("Incomplete or unordered six-file JNI clocks and scored pictures")
+    scan = fields(lines[scans[0]])
+    if scan.get("timeout") != "false" or scan.get("completed") != "5" or scan.get("failures") != "-" or not 0<int(scan["scanMs"])<=45000:
+        raise ValueError("Cold Quick lost a comparison or hit its original deadline")
+    last = 0
+    values = []
+    for i in range(6):
+        c, source, s = map(fields,segment[3*i:3*i+3])
+        start, end, cpu, wait, margin = (int(c[k]) for k in ("start","end","cpuMs","waitNs","boundNs"))
+        wall, cpu = end-start, cpu*1_000_000
+        outer, seek, demux, decode, grid, shape = (int(s[k]) for k in (
+            "outerNs","seekNs","demuxNs","decodeNs","gridNs","shapeNs"))
+        p, g = (744,720) if i==0 else (882,864)
+        if (int(c["tid"])<=0 or start<=last or not 0<cpu<=wall+2_000_000 or not 0<wall<=outer or
+                margin<0 or wait < -1 or (wait>=0 and wait+cpu>wall+margin+2_000_000) or c["ok"]!="true" or c["nice"]!="5" or
+                int(s["slot"])!=i or [int(s[k]) for k in ("packets","outputs","grids")] != [p,p,g] or
+                s["hash"]!=P56_FADE_HASHES[i] or
+                source != dict(index=str(i),scope="app-media",packets=str(p),frames=str(g)) or
+                min(seek,demux,decode,grid,shape)<0 or not 0<seek+demux+decode+grid<=wall+2_000_000 or shape>outer):
+            raise ValueError("Wrong source, fingerprint, clock or stage for slot "+str(i))
+        last=end
+        values.append((wall,cpu,wait,outer,seek,demux,decode,grid,shape,margin))
+    sums=[sum(v) for v in zip(*values)]
+    if sums[3]>int(scan["scanMs"])*1_000_000+2_000_000:
+        raise ValueError("Declared reader time exceeds the serial cold scan")
+    review=[fields(l) for l in lines[scans[0]+1:] if l.startswith("STACK_COST_REVIEW ")]
+    if len(review)!=1 or review[0]["proposedUs"]!="132,24225,-17676,null,null" or not int(scan["scanMs"])<=int(review[0]["tapToReviewMs"])<=45000:
+        raise ValueError("Review was not reached with all correct offsets before the original deadline")
+    # Kernel run-queue accounting can be disabled or unreadable in a guest. Do not turn that into zero wait.
+    wait = sums[2] if all(v[2]>=0 for v in values) and sums[2]>0 else -1
+    print(f"STACK_COST_TOTAL files=6 scanMs={scan['scanMs']} tapToReviewMs={review[0]['tapToReviewMs']} " +
+          " ".join(f"{k}Ns={v}" for k,v in zip(("jni","cpu","runQueue","outer","seek","demux","decode","grid","shape","clockBound"),
+                   (sums[0],sums[1],wait,*sums[3:]),strict=True))+" packets=5154 outputs=5154 grids=5040", flush=True)
+    return values
+
+
 def verify_direct_stack(log):
     lines = log.read_text(encoding="utf-8").splitlines()
     if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-edge-observer":
@@ -4146,6 +4264,8 @@ def main():
     parser.add_argument("--verify-direct-avc-stack", action="store_true", help="Require exact Quick, Review, Apply and production playback evidence")
     parser.add_argument("--verify-edge-apk", action="store_true", help="Check all six P64 fixture hashes inside the built test APK before boot")
     parser.add_argument("--luma-screen", choices=("first","remaining"), help="Compare native picture evidence and acquisition under a fixed hosted decode load")
+    parser.add_argument("--cold-cost-stage", action="store_true", help="Observe the original reader on its own Android thread")
+    parser.add_argument("--cold-cost-report", action="store_true", help="Validate the six timing records before interpreting the UI verdict")
     parser.add_argument("--compare-stack-jank", action="store_true", help="Compare Close versus Apply under the same real Stack workload")
     parser.add_argument("--compare-stack-scan", action="store_true", help="Compare live picture acquisition with paced exact-frame replay")
     parser.add_argument("--verify-stack-controls", action="store_true", help="Verify actual scroll, Cancel, seek and fresh-scanning behavior")
@@ -4215,6 +4335,12 @@ def main():
         return
     if args.luma_screen:
         luma_screen(args.directory, args.luma_screen)
+        return
+    if args.cold_cost_stage:
+        cold_cost_stage(args.directory)
+        return
+    if args.cold_cost_report:
+        cold_cost_report(args.directory.read_text(encoding="utf-8").splitlines())
         return
     if args.verify_edge_apk:
         verify_edge_apk(args.directory)
