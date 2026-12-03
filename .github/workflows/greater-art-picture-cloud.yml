@@ -32,6 +32,7 @@ on:
           - direct-avc-stack-uri-review
           - direct-avc-stack-boundary
           - direct-avc-stack-edge-observer
+          - direct-avc-luma-screen
           - direct-avc-stack-jank
           - direct-avc-stack-scan
           - direct-avc-stack-controls

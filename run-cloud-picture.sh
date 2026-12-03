@@ -43,6 +43,7 @@ case "$mode" in
   decoder-callbacks) fixture_options=(); worker_load=off; callback_route=local ;;
   decoder-platform-callbacks) fixture_options=(); worker_load=off; callback_route=platform ;;
   direct-avc-host|direct-avc-cadence|direct-avc-cut-bounds|direct-avc-edit-mix|direct-avc-soft-match) fixture_options=(); worker_load=off ;;
+  direct-avc-luma-screen) fixture_options=(); worker_load=off ;;
   direct-avc-android) fixture_options=(); worker_load=off; direct_android=default ;;
   direct-avc-android-low-cpu) fixture_options=(); worker_load=off; direct_android=low-cpu ;;
   direct-avc-stack-ui) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
@@ -75,6 +76,68 @@ free_kib=$(df -Pk "${RUNNER_TEMP:?}" | awk 'NR == 2 { print $4 }')
 if (( free_kib < 6 * 1024 * 1024 )); then
   echo "Less than 6 GiB for SDK, debug build and generated fixtures." >&2
   exit 4
+fi
+
+if [[ $mode == direct-avc-luma-screen ]]; then
+  # Early CPU/evidence screen only. Keep the existing Android player and its full-color decoder untouched.
+  mem_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  printf 'LUMA_HOST vcpus=%s ramKiB=%s diskKiB=%s kvmPresent=%s emulator=false\n' "$(nproc)" "$mem_kib" "$free_kib" "$(test -c /dev/kvm && echo true || echo false)"
+  (( mem_kib >= 6 * 1024 * 1024 && free_kib >= 8 * 1024 * 1024 ))
+  test -c /dev/kvm
+  if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null || ! command -v nasm >/dev/null; then
+    sudo apt-get update -qq
+    sudo apt-get install -y --no-install-recommends ffmpeg nasm
+  fi
+  scratch=$(mktemp -d "$RUNNER_TEMP/ga-luma-screen.XXXXXXXX")
+  ffmpeg_commit=8ae0b34901ba60a802f183ee75a250a9fc3e09a5
+  git init -q "$scratch/ffmpeg"
+  git -C "$scratch/ffmpeg" fetch --depth=1 https://github.com/FFmpeg/FFmpeg.git "$ffmpeg_commit"
+  git -C "$scratch/ffmpeg" checkout -q --detach FETCH_HEAD
+  [[ $(git -C "$scratch/ffmpeg" rev-parse HEAD) == "$ffmpeg_commit" ]]
+  for arm in current luma; do
+    mkdir "$scratch/obj-$arm"
+    gray=--disable-gray; bit=0
+    if [[ $arm == luma ]]; then gray=--enable-gray; bit=1; fi
+    (
+      cd "$scratch/obj-$arm"
+      "$scratch/ffmpeg/configure" --prefix="$scratch/lib-$arm" --disable-autodetect --disable-doc --disable-debug \
+        --disable-programs --disable-network --disable-everything --enable-protocol=file --enable-demuxer=mov \
+        --enable-decoder=h264 --enable-pthreads --disable-avdevice --disable-avfilter --disable-swscale \
+        --disable-swresample --enable-static --disable-shared "$gray" >configure-summary.txt
+      grep -Fx "#define CONFIG_GRAY $bit" config.h
+      make -s -j"$(nproc)" >compile-log.txt
+      make -s install >install-log.txt
+    )
+  done
+  # These are precisely the archived P56 matcher inputs and challenges. No original media is used.
+  python3 -B "$kit/make_fixtures.py" --hd "$scratch/hd"
+  python3 -B "$kit/make_fixtures.py" "$scratch/small"
+  python3 -B "$kit/make_fixtures.py" --edit-mix "$scratch/hd"
+  python3 -B "$kit/make_fixtures.py" --edit-holdout "$scratch/hd"
+  GA_PROBE_MODE=direct-avc-soft-match python3 -B "$kit/make_fixtures.py" --prepare-direct-avc "$scratch"
+  testfile='greater-art/app/src/test/java/com/local/listentomusic/playback/CloudDirectAvcTest.kt'
+  [[ $(git -C "$source_root" status --porcelain --untracked-files=all) == "?? $testfile" ]]
+  python3 -B "$kit/make_fixtures.py" --luma-screen first "$scratch"
+  for arm in current luma; do
+    runroot="$scratch/verify-$arm"
+    mkdir "$runroot"
+    ln -s "$scratch/hd" "$runroot/hd"
+    ln -s "$scratch/small" "$runroot/small"
+    ln -s "$scratch/reader-$arm" "$runroot/direct-avc"
+    (
+      cd "$android_project"
+      export GA_DIRECT_AVC_SCRATCH="$runroot" GA_PROBE_MODE=direct-avc-soft-match
+      bash ./gradlew :app:testDebugUnitTest --rerun --no-build-cache --no-daemon \
+        --tests 'com.local.listentomusic.playback.CloudDirectAvcTest' \
+        --tests 'com.local.listentomusic.playback.StackPictureAlignmentTest'
+      xml="$android_project/app/build/test-results/testDebugUnitTest/TEST-com.local.listentomusic.playback.CloudDirectAvcTest.xml"
+      python3 -B "$kit/make_fixtures.py" --verify-direct-avc "$xml"
+      printf 'LUMA_KOTLIN arm=%s xmlSha256=%s originalChecks=passed\n' "$arm" "$(sha256sum "$xml" | cut -d' ' -f1)"
+    )
+  done
+  # Even exact matches cannot qualify an optimization below the declared native timing target.
+  python3 -B "$kit/make_fixtures.py" --luma-screen remaining "$scratch"
+  exit 0
 fi
 
 if [[ $mode == direct-avc-host || $mode == direct-avc-cadence || $mode == direct-avc-cut-bounds || $mode == direct-avc-edit-mix || $mode == direct-avc-soft-match ]]; then

@@ -10,8 +10,10 @@ from pathlib import Path
 import random
 import re
 import signal
+import shlex
 from statistics import median
 import subprocess
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -2716,6 +2718,182 @@ def verify_edge_apk(apk, expected=EDGE_APK_HASHES):
     print("STACK_BOUNDARY_APK_FIXTURES exact=6 source=P64 verifiedBeforeBoot=true", flush=True)
 
 
+def luma_evidence(data, plane=False):
+    """Compare every original input/output PTS and every luma byte; exclude only elapsed-time tags."""
+    digest, counts, timing = hashlib.sha256(), {c: 0 for c in "WEPDFH"}, {}
+    pos, ended, last = 0, False, None
+    while pos < len(data):
+        begin = pos
+        if ended or len(data) - pos < 9:
+            raise ValueError("Incomplete native picture record")
+        kind = chr(data[pos])
+        n = int.from_bytes(data[pos+1:pos+9], "big", signed=True)
+        pos += 9
+        if kind in counts:
+            size = 256 if kind == "F" else 32 if kind == "H" else 0
+            if (size > len(data)-pos or (kind == "F" and last != ("D", n)) or
+                    (kind == "H" and (not plane or last != ("F", n)))):
+                raise ValueError("Missing or disconnected exact-picture evidence")
+            pos += size
+            counts[kind] += 1
+            digest.update(data[begin:pos])
+        elif kind in "SRCL" and kind not in timing and n >= 0:
+            timing[kind] = n
+        elif kind == "Z" and n == 0:
+            ended = True
+        else:
+            raise ValueError(f"Unknown, repeated, or invalid native record {kind}")
+        last = (kind, n)
+    if not ended or set(timing) != set("SRCL") or counts["W"] != counts["E"] or (
+            plane and counts["H"] != counts["F"]):
+        raise ValueError("Incomplete timing/window/full-luma records")
+    return digest.hexdigest(), counts, timing
+
+
+def luma_screen(scratch, phase):
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or
+            os.environ.get("GA_PROBE_MODE") != "direct-avc-luma-screen" or
+            not scratch.resolve().is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())):
+        raise ValueError("This screen is restricted to the approved disposable host")
+    arms = ("current", "luma")
+    color = scratch / "moving-color.mp4"
+    clips = [scratch / "six" / f"editmix-3-{i}.mp4" for i in range(6)]
+    record = scratch / "first-luma-pair.json"
+    if phase == "first":
+        # A non-neutral High-profile B-frame control, not a color filter on grayscale input.
+        subprocess.run(["ffmpeg","-v","error","-nostdin","-n","-f","lavfi","-i",
+                        "testsrc2=size=1920x1080:rate=30:duration=4","-an","-threads","1",
+                        "-c:v","libx264","-preset","veryfast","-crf","20","-profile:v","high","-bf","3",
+                        "-g","60","-pix_fmt","yuv420p",str(color)],check=True,timeout=100)
+        kinds = subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_frames",
+                    "-show_entries","frame=pict_type","-of","json",str(color)],timeout=30)
+        pictures = [q["pict_type"] for q in json.loads(kinds)["frames"]]
+        sample = subprocess.check_output(["ffmpeg","-v","error","-threads","1","-i",str(color),"-frames:v","1",
+                                          "-pix_fmt","yuv420p","-f","rawvideo","pipe:1"],timeout=20)
+        pixels = 1920*1080
+        chroma = [sum(abs(x-128)>12 for x in p) for p in (sample[pixels:pixels+pixels//4],sample[pixels+pixels//4:])]
+        if len(pictures) != 120 or not {"I","P","B"} <= set(pictures) or len(sample)!=pixels*3//2 or min(chroma)<pixels//40:
+            raise ValueError("Color challenge lacks active U/V, 120 frames, or picture reordering")
+        print(f"LUMA_COLOR frames=120 bFrames={pictures.count('B')} nonNeutralU={chroma[0]} nonNeutralV={chroma[1]}",flush=True)
+        clips[0].parent.mkdir()
+        for i, clip in enumerate(clips):
+            fps = 30 if i == 0 else 24
+            verified_stack_remux(scratch/"hd"/clip.name,clip,72*fps,fps=fps)
+            with clip.open("rb") as f:
+                if hashlib.file_digest(f,"sha256").hexdigest()!=EDGE_APK_HASHES[i]:
+                    raise ValueError("Frozen Stack input differs: "+clip.name)
+        source = (scratch/"direct_avc.c").read_text()
+        if source != DIRECT_AVC_SOURCE:
+            raise ValueError("The baseline reader is no longer the archived implementation")
+        all_y = """
+            struct AVSHA *digest = av_sha_alloc();
+            uint8_t sum[32];
+            if (!digest || av_sha_init(digest, 256) < 0) return -1;
+            for (int line = 0; line < height; line++)
+                av_sha_update(digest, frame->data[0] + line * frame->linesize[0], width);
+            av_sha_final(digest, sum);
+            av_free(digest);
+            if (tagged_time('H', pts) < 0 || fwrite(sum, 1, sizeof(sum), stdout) != sizeof(sum)) return -1;
+"""
+        control = {}
+        for arm in arms:
+            # Use two FFmpeg libraries so enabling optional gray branches cannot slow the measured baseline.
+            env = dict(os.environ, PKG_CONFIG_LIBDIR=str(scratch/f"lib-{arm}"/"lib/pkgconfig"), PKG_CONFIG_PATH="")
+            flags = shlex.split(subprocess.check_output(["pkg-config","--static","--cflags","--libs",
+                               "libavformat","libavcodec","libavutil"],text=True,env=env))
+            code = source
+            anchor = "    codec->pkt_timebase = stream->time_base;"
+            if code.count(anchor)!=1:
+                raise ValueError("Unexpected decoder setup")
+            if arm == "luma": code = code.replace(anchor, "    codec->flags |= AV_CODEC_FLAG_GRAY;\n"+anchor)
+            for proof in (False,True):
+                c = scratch / f"reader-{arm}{'-proof' if proof else ''}.c"
+                timing_line = "            timing->sample += now_ns() - begin;"
+                if code.count(timing_line)!=1: raise ValueError("Unexpected sample location")
+                includes = "#include <libavutil/intreadwrite.h>"
+                if code.count(includes)!=1: raise ValueError("Unexpected reader includes")
+                c.write_text(code.replace(includes, includes+"\n#include <libavutil/sha.h>\n#include <libavutil/mem.h>")
+                             .replace(timing_line,all_y+timing_line) if proof else code)
+                subprocess.run(["cc","-O3","-Wall","-Wextra","-Werror","-DGA_DIRECT_AVC_LOW_CPU",str(c),
+                                *flags,"-o",str(c.with_suffix(""))],check=True)
+                deps=subprocess.check_output(["ldd",str(c.with_suffix(""))],text=True)
+                if any(n in deps for n in ("libavformat.so","libavcodec.so","libavutil.so")):
+                    raise ValueError("Reader linked system FFmpeg instead of the pinned static build")
+            out=subprocess.check_output([str(scratch/f"reader-{arm}-proof"),str(color),"1920","1080","0","4000000"],timeout=45)
+            sig, count, _=luma_evidence(out,plane=True)
+            if count["F"]!=120 or count["D"] !=120 or count["H"]!=120 or count["W"]!=1:
+                raise ValueError("Incomplete full-plane color comparison")
+            control[arm]=sig
+            print(f"LUMA_FULL_PLANE arm={arm} fullFrames=120 digest={sig}",flush=True)
+        if control["current"]!=control["luma"]:
+            raise ValueError("Gray mode changed timestamps or full-resolution luma on the colored clip; stop")
+        prior=[]
+    else:
+        prior=json.loads(record.read_text())
+        if len(prior)!=2 or [(n["pair"],n["arm"]) for n in prior]!=[(1,"current"),(1,"luma")]:
+            raise ValueError("Missing first qualified pair")
+    for pair in ([1] if phase == "first" else range(2,6)):
+        for arm in (arms if pair%2 else tuple(reversed(arms))):
+            # Equal, declared warm OS file cache; each native analysis starts in a fresh process.
+            for clip in clips:
+                with clip.open("rb") as f:
+                    while f.read(1024*1024): pass
+            live = subprocess.Popen(["ffmpeg","-v","error","-nostdin","-stats_period","0.1","-progress","pipe:1",
+                   "-re","-stream_loop","-1","-threads","1","-i",str(color),"-map","0:v:0","-f","null","-"],
+                   stdout=subprocess.PIPE,text=True)
+            stats=[0]; ready=threading.Event()
+            def observe():
+                for line in live.stdout:
+                    if line.startswith("frame="):
+                        stats[0]=int(line.split("=",1)[1])
+                        if stats[0]>=15: ready.set()
+            observer=threading.Thread(target=observe,daemon=True);observer.start()
+            try:
+                if not ready.wait(9): raise ValueError("Concurrent color decoder did not start")
+                first=stats[0]; start=time.monotonic(); end=start+45
+                totals={k:0 for k in "PDFSRCL"}; sigs=[]
+                for i,clip in enumerate(clips):
+                    # Exact 72 s QUICK plan: eight seconds per third; companions extend each end two seconds.
+                    bounds=([8,16,32,40,56,64] if i==0 else [6,18,30,42,54,66])
+                    left=end-time.monotonic()
+                    if left<=0: raise ValueError("Six-file acquisition exceeded 45 seconds")
+                    data=subprocess.check_output([str(scratch/f"reader-{arm}"),str(clip),"1920","1080",
+                                       *[str(n*1000000) for n in bounds]],timeout=left)
+                    sig,counts,timers=luma_evidence(data); sigs.append(sig)
+                    if (counts["W"]!=3 or counts["P"]!=(744 if i==0 else 882) or counts["D"]!=counts["P"]
+                            or counts["F"]!=(720 if i==0 else 864)):
+                        raise ValueError("Incorrect packet, decoded-frame, or evidence count on "+clip.name)
+                    for k in "PDF": totals[k]+=counts[k]
+                    for k in "SRCL": totals[k]+=timers[k]
+                elapsed=time.monotonic()-start
+                fps=(stats[0]-first)/elapsed
+                if live.poll() is not None or not 25<=fps<=35 or elapsed>45: raise ValueError(f"Unqualified load/deadline: {fps=:.2f} {elapsed=:.3f}")
+            finally:
+                live.terminate()
+                try: live.wait(timeout=4)
+                except subprocess.TimeoutExpired: live.kill(); live.wait()
+                observer.join(timeout=2)
+            row=dict(pair=pair,arm=arm,seconds=elapsed,fps=fps,hashes=sigs,totals=totals)
+            print(f"LUMA_ARM pair={pair} arm={arm} seconds={elapsed:.6f} loadFps={fps:.2f} packets={totals['P']} "
+                  f"outputs={totals['D']} grids={totals['F']} seekMs={totals['S']/1e6:.2f} demuxMs={totals['R']/1e6:.2f} "
+                  f"decodeMs={totals['C']/1e6:.2f} sampleMs={totals['L']/1e6:.2f} "
+                  f"evidence={','.join(sigs)}",flush=True)
+            if prior and sigs!=prior[0]["hashes"]: raise ValueError("PTS, packet sequence or exact scoring pixels changed; stop")
+            prior.append(row)
+        if abs(prior[-1]["fps"]-prior[-2]["fps"])>3: raise ValueError("Concurrent decode rates do not match")
+    if phase=="first":
+        record.write_text(json.dumps(prior))
+        return
+    if len(prior)!=10: raise ValueError("Five qualified acquisition pairs are required")
+    times={a:[x["seconds"] for x in prior if x["arm"]==a] for a in arms}
+    old,new=(median(times[a]) for a in arms)
+    gain=(old-new)/old
+    print(f"LUMA_SCREEN currentMedian={old:.6f} lumaMedian={new:.6f} "
+          f"currentSlowest={max(times['current']):.6f} lumaSlowest={max(times['luma']):.6f} "
+          f"gainPct={100*gain:.2f} advance={str(gain>=.2).lower()} scope=native-host-acquisition-only",flush=True)
+    if gain<.2: raise ValueError("Less than 20 percent native acquisition improvement; do not promote")
+
+
 def verify_direct_stack(log):
     lines = log.read_text(encoding="utf-8").splitlines()
     if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-edge-observer":
@@ -3967,6 +4145,7 @@ def main():
     parser.add_argument("--prepare-direct-avc-stack", action="store_true", help="Stage the P38 reader for the actual hosted Stack screen")
     parser.add_argument("--verify-direct-avc-stack", action="store_true", help="Require exact Quick, Review, Apply and production playback evidence")
     parser.add_argument("--verify-edge-apk", action="store_true", help="Check all six P64 fixture hashes inside the built test APK before boot")
+    parser.add_argument("--luma-screen", choices=("first","remaining"), help="Compare native picture evidence and acquisition under a fixed hosted decode load")
     parser.add_argument("--compare-stack-jank", action="store_true", help="Compare Close versus Apply under the same real Stack workload")
     parser.add_argument("--compare-stack-scan", action="store_true", help="Compare live picture acquisition with paced exact-frame replay")
     parser.add_argument("--verify-stack-controls", action="store_true", help="Verify actual scroll, Cancel, seek and fresh-scanning behavior")
@@ -4033,6 +4212,9 @@ def main():
         return
     if args.prepare_direct_avc_stack:
         prepare_direct_avc(args.directory, android=True, stack=True)
+        return
+    if args.luma_screen:
+        luma_screen(args.directory, args.luma_screen)
         return
     if args.verify_edge_apk:
         verify_edge_apk(args.directory)
