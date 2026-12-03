@@ -30,6 +30,7 @@ on:
           - direct-avc-stack-soft-match
           - direct-avc-stack-uri
           - direct-avc-stack-uri-review
+          - direct-avc-stack-boundary
           - direct-avc-stack-jank
           - direct-avc-stack-scan
           - direct-avc-stack-controls

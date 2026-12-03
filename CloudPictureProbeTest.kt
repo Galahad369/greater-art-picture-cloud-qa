@@ -4074,3 +4074,127 @@ GA_DIRECT_AVC_URI_USER_REVIEW_END */
                         if (failure != null) throw failure
                     }
 GA_DIRECT_AVC_URI_CONFIRMATION_END */
+
+/* GA_DIRECT_AVC_BOUNDARY_BEGIN
+                    val armName = requireNotNull(args.getString("gaBoundary"))
+                    check(armName == "middle" || armName == "edge")
+                    val target = if (armName == "middle") 29_000L else 69_250L
+                    val applyButton = compose.onNodeWithTag("STACK_ALIGNMENT_APPLY")
+                        .assertTextContains("Apply timing (3)").assertIsDisplayed()
+                    val button = applyButton.fetchSemanticsNode()
+                    val center = button.positionOnScreen + Offset(button.size.width * .5f, button.size.height * .5f)
+                    check(center.x.isFinite() && center.y.isFinite() && button.size.width > 0 && button.size.height > 0)
+                    val expectedUs = applied.us()
+                    data class Point(val ms: Long, val pos: Long, val native: Int, val dropped: Int, val bits: String,
+                        val states: String, val positions: String, val offsets: String, val running: Int,
+                        val gate: Boolean, val primary: Int, val valid: Boolean, val faults: Boolean) {
+                        fun fields() = "pos=$pos native=$native dropped=$dropped play=$bits states=$states positions=$positions " +
+                            "offsets=$offsets running=$running gate=$gate primary=$primary quality=$valid faults=$faults"
+                    }
+                    // This function runs only on the app main looper. Look up players by ID, never by display name.
+                    fun point(): Point {
+                        val group = StackPlayback.state.value
+                        val live = requireNotNull(CloudDirectStackProbe.boundaryPlayers).invoke().toMap()
+                        val voices = files.map { live[it.path] }
+                        val fmt = player.videoFormat
+                        val counters = requireNotNull(player.videoDecoderCounters)
+                        counters.ensureUpdated()
+                        return Point(SystemClock.elapsedRealtime(), player.currentPosition, counters.renderedOutputBufferCount,
+                            counters.droppedBufferCount, voices.joinToString("") { if (it?.isPlaying == true) "1" else "0" },
+                            voices.joinToString(",") { (it?.playbackState ?: -1).toString() },
+                            voices.joinToString(",") { (it?.currentPosition ?: -1).toString() },
+                            group.slots.map { it.alignmentOffsetUs }.us(), group.runningTracks, group.synchronizing,
+                            files.indexOfFirst { it.path == group.primaryPath && it.path == player.currentMediaItem?.mediaId },
+                            fmt?.width == 1920 && fmt.height == 1080 && kotlin.math.abs(fmt.frameRate - 30f) < .1f &&
+                                player.playbackParameters.speed == 1f && VideoSurfaceOwner.state.value.owner == "BACKGROUND",
+                            voices.any { it == null || it.playerError != null } || group.slots.size != 6 ||
+                                group.slots.any { it.error != null || it.alignmentScale != 1.0 })
+                    }
+                    val handler = Handler(android.os.Looper.getMainLooper())
+                    val done = java.util.concurrent.CountDownLatch(1)
+                    val samples = ArrayList<Point>()
+                    val wraps = mutableListOf<String>()
+                    var invoked = 0
+                    var enter: Point? = null
+                    val listener = object : Player.Listener {
+                        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                            val origin = enter ?: return
+                            if (oldPosition.positionMs > 66_000 && newPosition.positionMs < 5_000) {
+                                wraps += "${SystemClock.elapsedRealtime()-origin.ms}:${oldPosition.positionMs}:${newPosition.positionMs}:$reason"
+                            }
+                        }
+                    }
+                    val poll = object : Runnable {
+                        override fun run() {
+                            val first = enter ?: return
+                            val sample = point()
+                            samples += sample
+                            if (sample.ms - first.ms >= 8_000L) done.countDown() else handler.postDelayed(this, 75L)
+                        }
+                    }
+                    val originalWrite = onMain { requireNotNull(StackPlayback.alignmentsCommand) }
+                    val physicalTap = { type: Int, down: Long ->
+                        val event = android.view.MotionEvent.obtain(down, SystemClock.uptimeMillis(), type, center.x, center.y, 0)
+                        try {
+                            event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+                            check(instrumentation.uiAutomation.injectInputEvent(event, true)) { "Android did not inject the button touch" }
+                        } finally { event.recycle() }
+                    }
+                    try {
+                        val seekAt = SystemClock.elapsedRealtime()
+                        onMain { StackPlayback.seek(target) }
+                        await("six voices resume after production seek ($armName)", 10_000) {
+                            playingAll() && stats.lastVideoMs.get() > seekAt && onMain {
+                                player.currentPosition in (target - 100)..(target + 1_600) && player.duration == 72_000L
+                            }
+                        }
+                        onMain {
+                            check(offsets() == original && StackAlignmentController.state.value.belongsTo(StackPlayback.state.value))
+                            player.addListener(listener)
+                            StackPlayback.alignmentsCommand = { values ->
+                                invoked++
+                                val first = point()
+                                enter = first
+                                originalWrite(values)
+                                handler.post(poll)
+                            }
+                        }
+                        val tapMs = SystemClock.elapsedRealtime()
+                        val down = SystemClock.uptimeMillis()
+                        physicalTap(android.view.MotionEvent.ACTION_DOWN, down)
+                        Thread.sleep(55)
+                        physicalTap(android.view.MotionEvent.ACTION_UP, down)
+                        check(done.await(14, TimeUnit.SECONDS)) { "Apply callback or timed per-voice samples missing ($armName)" }
+                        val first = requireNotNull(enter)
+                        val observations = onMain { samples.toList() }
+                        val crossed = onMain { wraps.toList() }
+                        val firstFrame = observations.firstOrNull { it.native > first.native }
+                        fun allMotion(s: Point) = s.bits == "111111" && s.running == 6 && !s.gate &&
+                            s.native > first.native && s.primary == 0 && !s.faults
+                        val motion = observations.firstOrNull(::allMotion)
+                        Log.i(tag, "STACK_BOUNDARY_BEGIN arm=$armName pid=${Process.myPid()} target=$target duration=72000 " +
+                            "tapToCommand=${first.ms-tapMs} commits=$invoked proposal=${proposed.us()} " +
+                            "evidence=${hashes.joinToString(",")} ${first.fields()}")
+                        for (mark in listOf(0L, 250L, 1000L, 3000L, 5000L, 6500L, 8000L)) {
+                            val s = observations.first { it.ms-first.ms >= mark }
+                            Log.i(tag, "STACK_BOUNDARY_SAMPLE arm=$armName mark=$mark measured=${s.ms-first.ms} ${s.fields()}")
+                        }
+                        val backwards = (listOf(first) + observations).zipWithNext().count { (a,b) -> a.pos > 66_000 && b.pos < 5_000 }
+                        var previous = ""
+                        for (s in listOf(first) + observations) {
+                            val flags = "${s.bits}/${s.states}/${s.running}/${s.gate}/${s.primary}/${s.faults}"
+                            if (flags != previous) Log.i(tag, "STACK_BOUNDARY_CHANGE arm=$armName measured=${s.ms-first.ms} ${s.fields()}")
+                            previous = flags
+                        }
+                        Log.i(tag, "STACK_BOUNDARY_END arm=$armName firstFrameMs=${firstFrame?.let { it.ms-first.ms } ?: -1} " +
+                            "allMotionMs=${motion?.let { it.ms-first.ms } ?: -1} wrapSamples=$backwards wraps=${crossed.joinToString(",").ifEmpty { "-" }} " +
+                            "offsetErrors=${observations.count { it.offsets != expectedUs }} samples=${observations.size} " +
+                            "ownerApplied=${StackAlignmentController.state.value.applied} touch=android")
+                    } finally {
+                        onMain {
+                            handler.removeCallbacks(poll)
+                            player.removeListener(listener)
+                            StackPlayback.alignmentsCommand = originalWrite
+                        }
+                    }
+GA_DIRECT_AVC_BOUNDARY_END */

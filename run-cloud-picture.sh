@@ -42,7 +42,7 @@ case "$mode" in
   direct-avc-stack-ui) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-cut-bounds) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-soft-match) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
-  direct-avc-stack-uri|direct-avc-stack-uri-review) fixture_options=(); worker_load=off; direct_android=stack-ui; descriptor=true ;;
+  direct-avc-stack-uri|direct-avc-stack-uri-review|direct-avc-stack-boundary) fixture_options=(); worker_load=off; direct_android=stack-ui; descriptor=true ;;
   direct-avc-stack-jank) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-scan) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-controls) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
@@ -319,6 +319,7 @@ if [[ $direct_android != off ]]; then
     git -C "$source_root" apply --recount --directory="$(dirname -- "$controller")" "$scratch/picture-review-guard.patch"
     git -C "$source_root" apply --recount "$scratch/picture-live-transport.patch"
     overlay=("$service" "$controller" "$decoder" "$screen")
+    if [[ $mode == direct-avc-stack-boundary ]]; then overlay+=("${service%/*}/StackPlaybackCoordinator.kt"); fi
     if [[ $mode == direct-avc-stack-scroll ]]; then
       overlay+=('greater-art/app/src/main/java/com/local/listentomusic/ui/GreaterArtApp.kt'
                 'greater-art/app/src/main/java/com/local/listentomusic/ui/components/AppBackground.kt')
@@ -543,6 +544,21 @@ if [[ $direct_android != off ]]; then
       run_stack stack-cut-bounds -e gaStackCutBounds true
     elif [[ $mode == direct-avc-stack-soft-match ]]; then
       run_stack stack-soft-match -e gaStackSoftMatch true
+    elif [[ $mode == direct-avc-stack-boundary ]]; then
+      # Collect BOTH arms before grading either one. Never rerun an arm to replace a miss.
+      suite_ok=true
+      for placement in middle edge; do
+        "$adb" -s "$serial" shell am force-stop com.local.listentomusic
+        if ! run_test "apply-$placement" 'OK (1 test)' -e class "$flow" -e gaStackSoftMatch true -e gaStackUri true -e gaBoundary "$placement"; then
+          suite_ok=false
+        fi
+        "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' |
+          awk -v arm="arm=$placement" '/^STACK_BOUNDARY_/ && $2 == arm' | tee -a "$scratch/boundary-pair.log"
+      done
+      "$adb" -s "$serial" shell "test ! -e '$guest'"
+      python3 -B "$kit/make_fixtures.py" --verify-direct-avc-stack "$scratch/boundary-pair.log"
+      [[ $suite_ok == true ]]
+      exit 0
     elif [[ $descriptor == true ]]; then
       run_stack stack-selected-uri -e gaStackSoftMatch true -e gaStackUri true
       "$adb" -s "$serial" shell "test ! -e '$guest'"

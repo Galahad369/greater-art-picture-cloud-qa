@@ -2106,6 +2106,29 @@ def stage_uri_review_control(kit, test):
     return test
 
 
+def stage_boundary(kit, test, decoder, service, coordinator):
+    def once(text, key, new):
+        if text.count(key) != 1:
+            raise ValueError("Pinned boundary-test anchor changed: " + key)
+        return text.replace(key, new, 1)
+    # Read-only access to the actual six ExoPlayers. No change to a transport method.
+    prop = "    @Volatile var onFrame: (() -> Unit)? = null"
+    decoder = once(decoder, prop, prop + "\n    @Volatile var boundaryPlayers: (() -> List<Pair<String, androidx.media3.exoplayer.ExoPlayer>>)? = null")
+    key = "        StackPlayback.alignmentsCommand = stackCoordinator::setAlignments"
+    service = once(service, key, key + "\n        CloudDirectStackProbe.boundaryPlayers = stackCoordinator::pictureQaPlayers")
+    key = "    fun voiceDiagnostics(): String"
+    coordinator = once(coordinator, key, """    internal fun pictureQaPlayers(): List<Pair<String, androidx.media3.exoplayer.ExoPlayer>> =
+        listOfNotNull(primaryPath?.let { it to main }) + voices.map { it.file.path to it.player }
+
+""" + key)
+    a = test.index("                    // Visit labels in reading order.")
+    b = test.index("                    if (scanArm == \"decode\") saveReplay(replayFile, reads)", a)
+    # This separate gate measures a physical Apply tap at two specified positions;
+    # it does not re-grade the already recorded all-row or confirmation tests.
+    test = test[:a] + direct_avc_payload(kit, "BOUNDARY") + test[b:]
+    return test, decoder, service, coordinator
+
+
 def stage_cut_bounds_for_stack(kit, decoder, *, with_fades=False):
     # Reuse the exact P53 calculation. Replace only its host deadline callback with Android cancellation.
     body = direct_avc_payload(kit, "CUT_BOUNDS").partition("    @Test fun independentCutIntervals")[0]
@@ -2260,12 +2283,17 @@ def prepare_direct_avc(scratch, android=False, stack=False):
         service = decoder.with_name("PlaybackService.kt")
         decoder_source, service_source, source, test = direct_stack_sources(
             kit, decoder.read_text(encoding="utf-8"), service.read_text(encoding="utf-8"), source)
-        if mode in ("direct-avc-stack-cut-bounds", "direct-avc-stack-soft-match", "direct-avc-stack-uri", "direct-avc-stack-uri-review"):
+        if mode in ("direct-avc-stack-cut-bounds", "direct-avc-stack-soft-match", "direct-avc-stack-uri", "direct-avc-stack-uri-review", "direct-avc-stack-boundary"):
             decoder_source = stage_cut_bounds_for_stack(kit, decoder_source, with_fades=mode != "direct-avc-stack-cut-bounds")
-        if mode in ("direct-avc-stack-uri", "direct-avc-stack-uri-review"):
+        if mode in ("direct-avc-stack-uri", "direct-avc-stack-uri-review", "direct-avc-stack-boundary"):
             source, test = stage_uri_stack(kit, source, test)
-            if mode == "direct-avc-stack-uri-review":
+            if mode in ("direct-avc-stack-uri-review","direct-avc-stack-boundary"):
                 test = stage_uri_review_control(kit, test)
+            if mode == "direct-avc-stack-boundary":
+                coordinator = decoder.with_name("StackPlaybackCoordinator.kt")
+                test, decoder_source, service_source, coord = stage_boundary(
+                    kit, test, decoder_source, service_source, coordinator.read_text(encoding="utf-8"))
+                coordinator.write_text(coord, encoding="utf-8")
             bridge = project / "app/src/debug/java/com/local/listentomusic/playback/CloudUriAvc.kt"
             bridge.parent.mkdir(parents=True, exist_ok=True)
             with bridge.open("x", encoding="utf-8") as out:
@@ -2310,7 +2338,7 @@ def prepare_direct_avc(scratch, android=False, stack=False):
             for clip, fps, *_ in CADENCE_CASES:
                 filename = f"cadence-{clip}.mp4"
                 verified_stack_remux(assets / "hd" / filename, output / filename, HD[2] * fps, fps=fps)
-        elif mode in ("direct-avc-stack-soft-match", "direct-avc-stack-uri", "direct-avc-stack-uri-review"):
+        elif mode in ("direct-avc-stack-soft-match", "direct-avc-stack-uri", "direct-avc-stack-uri-review", "direct-avc-stack-boundary"):
             for clip, fps in enumerate((30, 24, 24, 24, 24, 24)):
                 filename = f"editmix-3-{clip}.mp4"
                 verified_stack_remux(assets / "hd" / filename, output / filename, HD[2] * fps, fps=fps)
@@ -2664,6 +2692,9 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
 
 def verify_direct_stack(log):
     lines = log.read_text(encoding="utf-8").splitlines()
+    if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-boundary":
+        verify_boundary(lines)
+        return
     if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-uri-review":
         if [line for line in lines if line.startswith("STACK_URI_PREPARED ")] != [
                 "STACK_URI_PREPARED sources=6 beforeActivity=true duringPlaybackDecodes=0 coldTimingEligible=false"] or [
@@ -2791,6 +2822,54 @@ def verify_uri_records(lines):
     if [line for line in lines if line.startswith("STACK_URI_CONTROLS ")] != [control]:
         raise ValueError("Missing or failed Android descriptor boundary controls")
     print("STACK_URI_ACCEPT sources=6 exactRanges=true refusalControls=true shellSource=false", flush=True)
+
+
+def verify_boundary(lines):
+    before = "null,60000,-60000,null,125000,-75000"
+    after = "null,132,24225,-17676,125000,-75000"
+    gates, processes = [], set()
+    def rows(tag, arm):
+        parsed = [dict(word.split("=", 1) for word in s.split()[1:]) for s in lines if s.startswith(tag + " ")]
+        return [r for r in parsed if r["arm"] == arm]
+    for arm, target in (("middle",29000),("edge",69250)):
+        start, = rows("STACK_BOUNDARY_BEGIN", arm)
+        end, = rows("STACK_BOUNDARY_END", arm)
+        points = rows("STACK_BOUNDARY_SAMPLE", arm)
+        if [int(s["mark"]) for s in points] != [0,250,1000,3000,5000,6500,8000]:
+            raise ValueError(f"{arm}: missing ordered sampling windows")
+        for s in [start, *points]:
+            if (len(s["play"]) != 6 or not set(s["play"]) <= {"0","1"} or
+                any(len(s[k].split(",")) != 6 for k in ("states","positions","offsets"))):
+                raise ValueError(f"{arm}: missing per-track evidence")
+        pos = int(start["pos"])
+        if (start["pid"] in processes or int(start["target"]) != target or start["duration"] != "72000" or
+            start["commits"] != "1" or not 0 <= int(start["tapToCommand"]) <= 5000 or start["offsets"] != before or
+            start["proposal"] != "132,24225,-17676,null,null" or start["evidence"].split(",") != list(P56_FADE_HASHES) or
+            start["play"] != "111111" or start["states"] != "3,3,3,3,3,3" or start["running"] != "6" or
+            start["gate"] != "false" or start["quality"] != "true" or start["faults"] != "false" or start["primary"] != "0" or
+            not (28000 <= pos <= 34500 if arm == "middle" else 68500 <= pos <= 71500)):
+            raise ValueError(f"{arm}: wrong inputs, test position, starting state, or touchscreen Apply")
+        processes.add(start["pid"])
+        if (end["touch"] != "android" or int(end["samples"]) < 24 or
+            any(not 0 <= int(s["measured"])-int(s["mark"]) <= 500 for s in points) or
+            int(points[-1]["native"]) <= int(start["native"])):
+            raise ValueError(f"{arm}: missing native frames or a late measurement, cannot compare")
+        wrapped = int(end["wrapSamples"])
+        event_wrap = end["wraps"] != "-"
+        loop_ok = (wrapped == 0 and not event_wrap) if arm == "middle" else bool(wrapped or event_wrap)
+        t5, t8 = points[4], points[-1]
+        offsets_ok = end["offsetErrors"] == "0" and end["ownerApplied"] == "true" and all(s["offsets"] == after for s in points)
+        full = lambda s: (s["play"] == "111111" and s["running"] == "6" and s["gate"] == "false" and
+                          s["states"] == "3,3,3,3,3,3" and s["primary"] == "0" and s["faults"] == "false" and s["quality"] == "true")
+        frame, recovery = int(end["firstFrameMs"]), int(end["allMotionMs"])
+        ok = loop_ok and offsets_ok and full(t5) and full(t8) and 0 <= frame <= recovery <= 3000
+        gates.append(ok)
+        print(f"STACK_BOUNDARY_RESULT arm={arm} atMs={pos} firstRenderedMs={frame} allMotionMs={recovery} "
+              f"offsetsKept={offsets_ok} at5s={t5['play']}/{t5['running']} gate5s={t5['gate']} "
+              f"at8s={t8['play']}/{t8['running']} wrapSamples={wrapped} eventWrap={event_wrap} "
+              f"rendered={int(t8['native'])-int(start['native'])} dropped={int(t8['dropped'])-int(start['dropped'])} passed={ok}", flush=True)
+    if not all(gates):
+        raise ValueError("At least one real Apply missed the recovery, offsets, or continued-playback gate")
 
 
 def verify_prepared_review(lines):
