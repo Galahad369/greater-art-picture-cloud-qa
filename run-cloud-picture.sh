@@ -20,6 +20,12 @@ test_apk="$android_project/app/build/outputs/apk/androidTest/debug/app-debug-and
 component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
+placements=(middle edge)
+if [[ $mode == direct-avc-stack-edge-observer ]]; then
+  # P64 already measured the middle. Reuse its exact setup but only repeat the broken edge observer.
+  mode=direct-avc-stack-boundary
+  placements=(edge)
+fi
 route_cases=()
 callback_route=off
 direct_android=off
@@ -547,7 +553,7 @@ if [[ $direct_android != off ]]; then
     elif [[ $mode == direct-avc-stack-boundary ]]; then
       # Collect BOTH arms before grading either one. Never rerun an arm to replace a miss.
       suite_ok=true
-      for placement in middle edge; do
+      for placement in "${placements[@]}"; do
         "$adb" -s "$serial" shell am force-stop com.local.listentomusic
         if ! run_test "apply-$placement" 'OK (1 test)' -e class "$flow" -e gaStackSoftMatch true -e gaStackUri true -e gaBoundary "$placement"; then
           suite_ok=false

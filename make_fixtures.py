@@ -2262,6 +2262,8 @@ def prepare_direct_avc(scratch, android=False, stack=False):
     kit = Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
     source = direct_avc_payload(kit, "JVM")
     mode = os.environ.get("GA_PROBE_MODE")
+    if mode == "direct-avc-stack-edge-observer":
+        mode = "direct-avc-stack-boundary"  # Identical candidate app and input videos.
     if not android and mode in ("direct-avc-cadence", "direct-avc-cut-bounds"):
         marker = "    private fun checkDeadline(deadline: Long)"
         if source.count(marker) != 1:
@@ -2692,6 +2694,9 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
 
 def verify_direct_stack(log):
     lines = log.read_text(encoding="utf-8").splitlines()
+    if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-edge-observer":
+        verify_boundary(lines, arms=(("edge", 69250),), require_counter_health=True)
+        return
     if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-boundary":
         verify_boundary(lines)
         return
@@ -2824,14 +2829,14 @@ def verify_uri_records(lines):
     print("STACK_URI_ACCEPT sources=6 exactRanges=true refusalControls=true shellSource=false", flush=True)
 
 
-def verify_boundary(lines):
+def verify_boundary(lines, arms=(("middle",29000),("edge",69250)), require_counter_health=False):
     before = "null,60000,-60000,null,125000,-75000"
     after = "null,132,24225,-17676,125000,-75000"
     gates, processes = [], set()
     def rows(tag, arm):
         parsed = [dict(word.split("=", 1) for word in s.split()[1:]) for s in lines if s.startswith(tag + " ")]
         return [r for r in parsed if r["arm"] == arm]
-    for arm, target in (("middle",29000),("edge",69250)):
+    for arm, target in arms:
         start, = rows("STACK_BOUNDARY_BEGIN", arm)
         end, = rows("STACK_BOUNDARY_END", arm)
         points = rows("STACK_BOUNDARY_SAMPLE", arm)
@@ -2858,6 +2863,9 @@ def verify_boundary(lines):
         event_wrap = end["wraps"] != "-"
         loop_ok = (wrapped == 0 and not event_wrap) if arm == "middle" else bool(wrapped or event_wrap)
         t5, t8 = points[4], points[-1]
+        if require_counter_health and (end.get("counterRegressed") != "false" or int(end["epochs"]) < 1 or
+                start.get("decoder") != "true" or int(end["nullCounters"]) < 0):
+            raise ValueError(f"{arm}: native decoder counter evidence is invalid")
         offsets_ok = end["offsetErrors"] == "0" and end["ownerApplied"] == "true" and all(s["offsets"] == after for s in points)
         full = lambda s: (s["play"] == "111111" and s["running"] == "6" and s["gate"] == "false" and
                           s["states"] == "3,3,3,3,3,3" and s["primary"] == "0" and s["faults"] == "false" and s["quality"] == "true")

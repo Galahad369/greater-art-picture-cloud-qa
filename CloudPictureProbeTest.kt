@@ -4087,20 +4087,40 @@ GA_DIRECT_AVC_URI_CONFIRMATION_END */
                     val expectedUs = applied.us()
                     data class Point(val ms: Long, val pos: Long, val native: Int, val dropped: Int, val bits: String,
                         val states: String, val positions: String, val offsets: String, val running: Int,
-                        val gate: Boolean, val primary: Int, val valid: Boolean, val faults: Boolean) {
+                        val gate: Boolean, val primary: Int, val valid: Boolean, val faults: Boolean,
+                        val decoderPresent: Boolean, val format: String, val epochCount: Int) {
                         fun fields() = "pos=$pos native=$native dropped=$dropped play=$bits states=$states positions=$positions " +
-                            "offsets=$offsets running=$running gate=$gate primary=$primary quality=$valid faults=$faults"
+                            "offsets=$offsets running=$running gate=$gate primary=${this.primary} quality=$valid faults=$faults " +
+                            "decoder=$decoderPresent format=${this.format} epochs=$epochCount"
                     }
+                    // A renderer transition can remove the counter object temporarily. Preserve real deltas only.
+                    val counterEpochs = java.util.IdentityHashMap<androidx.media3.exoplayer.DecoderCounters, Pair<Int, Int>>()
+                    var renderedSeen = 0
+                    var droppedSeen = 0
+                    var counterMissing = 0
+                    var counterRegressed = false
                     // This function runs only on the app main looper. Look up players by ID, never by display name.
                     fun point(): Point {
                         val group = StackPlayback.state.value
                         val live = requireNotNull(CloudDirectStackProbe.boundaryPlayers).invoke().toMap()
                         val voices = files.map { live[it.path] }
                         val fmt = player.videoFormat
-                        val counters = requireNotNull(player.videoDecoderCounters)
-                        counters.ensureUpdated()
-                        return Point(SystemClock.elapsedRealtime(), player.currentPosition, counters.renderedOutputBufferCount,
-                            counters.droppedBufferCount, voices.joinToString("") { if (it?.isPlaying == true) "1" else "0" },
+                        val counters = player.videoDecoderCounters
+                        if (counters == null) {
+                            counterMissing++
+                        } else {
+                            counters.ensureUpdated()
+                            val rendered = counters.renderedOutputBufferCount
+                            val dropped = counters.droppedBufferCount
+                            val last = counterEpochs.put(counters, rendered to dropped)
+                            val frameDelta = rendered - (last?.first ?: 0)
+                            val dropDelta = dropped - (last?.second ?: 0)
+                            if (frameDelta < 0 || dropDelta < 0) counterRegressed = true
+                            renderedSeen += frameDelta.coerceAtLeast(0)
+                            droppedSeen += dropDelta.coerceAtLeast(0)
+                        }
+                        return Point(SystemClock.elapsedRealtime(), player.currentPosition, renderedSeen,
+                            droppedSeen, voices.joinToString("") { if (it?.isPlaying == true) "1" else "0" },
                             voices.joinToString(",") { (it?.playbackState ?: -1).toString() },
                             voices.joinToString(",") { (it?.currentPosition ?: -1).toString() },
                             group.slots.map { it.alignmentOffsetUs }.us(), group.runningTracks, group.synchronizing,
@@ -4108,7 +4128,8 @@ GA_DIRECT_AVC_URI_CONFIRMATION_END */
                             fmt?.width == 1920 && fmt.height == 1080 && kotlin.math.abs(fmt.frameRate - 30f) < .1f &&
                                 player.playbackParameters.speed == 1f && VideoSurfaceOwner.state.value.owner == "BACKGROUND",
                             voices.any { it == null || it.playerError != null } || group.slots.size != 6 ||
-                                group.slots.any { it.error != null || it.alignmentScale != 1.0 })
+                                group.slots.any { it.error != null || it.alignmentScale != 1.0 },
+                            counters != null, fmt?.let { "${it.width}x${it.height}@${it.frameRate}" } ?: "-", counterEpochs.size)
                     }
                     val handler = Handler(android.os.Looper.getMainLooper())
                     val done = java.util.concurrent.CountDownLatch(1)
@@ -4182,14 +4203,15 @@ GA_DIRECT_AVC_URI_CONFIRMATION_END */
                         val backwards = (listOf(first) + observations).zipWithNext().count { (a,b) -> a.pos > 66_000 && b.pos < 5_000 }
                         var previous = ""
                         for (s in listOf(first) + observations) {
-                            val flags = "${s.bits}/${s.states}/${s.running}/${s.gate}/${s.primary}/${s.faults}"
+                            val flags = "${s.bits}/${s.states}/${s.running}/${s.gate}/${s.primary}/${s.faults}/${s.decoderPresent}/${s.epochCount}"
                             if (flags != previous) Log.i(tag, "STACK_BOUNDARY_CHANGE arm=$armName measured=${s.ms-first.ms} ${s.fields()}")
                             previous = flags
                         }
                         Log.i(tag, "STACK_BOUNDARY_END arm=$armName firstFrameMs=${firstFrame?.let { it.ms-first.ms } ?: -1} " +
                             "allMotionMs=${motion?.let { it.ms-first.ms } ?: -1} wrapSamples=$backwards wraps=${crossed.joinToString(",").ifEmpty { "-" }} " +
                             "offsetErrors=${observations.count { it.offsets != expectedUs }} samples=${observations.size} " +
-                            "ownerApplied=${StackAlignmentController.state.value.applied} touch=android")
+                            "ownerApplied=${StackAlignmentController.state.value.applied} touch=android " +
+                            "nullCounters=$counterMissing counterRegressed=$counterRegressed epochs=${counterEpochs.size}")
                     } finally {
                         onMain {
                             handler.removeCallbacks(poll)
