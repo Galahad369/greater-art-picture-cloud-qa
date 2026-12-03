@@ -3433,7 +3433,15 @@ def run_optimized_play(adb_and_serial):
         inbox.put(None)
     threading.Thread(target=drain, daemon=True).start()
     try:
-        call("shell", "am", "start", "-W", "-n", pkg + "/.MainActivity")
+        launch = ("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg)
+        resolved = call("shell", "cmd", "package", "resolve-activity", "--brief", *launch).splitlines()
+        expected = {pkg + "/.LauncherActivity", pkg + "/" + pkg + ".LauncherActivity"}
+        if not resolved or resolved[-1].strip() not in expected:
+            raise ValueError("The installed package has no matching public launcher")
+        status = call("shell", "am", "start", "-W", *launch)
+        if "Status: ok" not in status.splitlines():
+            raise ValueError("Normal MAIN/LAUNCHER entry did not open")
+        print("OPT_LAUNCH entry=MAIN/LAUNCHER verified=true", flush=True)
         lines = []
         deadline = time.monotonic() + 150
         tapped = False
