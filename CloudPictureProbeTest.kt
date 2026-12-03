@@ -3870,3 +3870,119 @@ internal object CloudOptimizedPlay {
     }
 }
 GA_OPTIMIZED_PLAY_END */
+
+/* GA_DIRECT_AVC_URI_BRIDGE_BEGIN
+package com.local.listentomusic.playback
+
+import android.content.ContentResolver
+import android.content.res.AssetFileDescriptor
+import android.net.Uri
+import java.io.FileNotFoundException
+import java.util.concurrent.Executors
+import java.util.function.BooleanSupplier
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+// Hosted test build only. The approved descriptor is the decoder's only input.
+internal object CloudUriAvc {
+    init { System.loadLibrary("ga_uri") }
+
+    private external fun readSlice(fd: Int, start: Long, length: Long, times: LongArray,
+        deadline: Long, cancel: BooleanSupplier): ByteArray?
+
+    suspend fun fromAsset(asset: AssetFileDescriptor, windows: List<StackPictureWindow>,
+            deadline: Long, stop: BooleanSupplier = BooleanSupplier { false }): ByteArray? {
+        val job = currentCoroutineContext()[Job]
+        val times = windows.flatMap { listOf(it.startUs, it.endUs) }.toLongArray()
+        // Native analysis uses nice 5. Never change the priority of a shared worker.
+        return Executors.newSingleThreadExecutor { task -> Thread(task, "ga-picture-fd") }
+            .asCoroutineDispatcher().use { worker ->
+                withContext(worker) {
+                    val bytes = readSlice(asset.parcelFileDescriptor.fd, asset.startOffset,
+                        asset.declaredLength, times, deadline, BooleanSupplier {
+                            job?.isActive == false || stop.asBoolean
+                        })
+                    currentCoroutineContext().ensureActive()
+                    bytes?.takeIf { System.nanoTime() < deadline }
+                }
+            }
+    }
+
+    suspend fun read(resolver: ContentResolver, uri: Uri, windows: List<StackPictureWindow>,
+            deadline: Long): ByteArray? {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return null
+        return try {
+            resolver.openAssetFileDescriptor(uri, "r")?.use { fromAsset(it, windows, deadline) }
+        } catch (_: FileNotFoundException) { null }
+        catch (_: SecurityException) { null }
+    }
+}
+GA_DIRECT_AVC_URI_BRIDGE_END */
+
+/* GA_DIRECT_AVC_URI_READER_BEGIN
+    internal suspend fun readUri(context: android.content.Context, uri: android.net.Uri,
+            windows: List<StackPictureWindow>, deadline: Long): Read {
+        val began = System.nanoTime()
+        val bytes = requireNotNull(CloudUriAvc.read(context.contentResolver, uri, windows, deadline)) {
+            "The selected source did not supply complete picture evidence"
+        }
+        val result = DataInputStream(bytes.inputStream()).use { parse(it, windows, deadline) }
+        checkDeadline(deadline)
+        return result.copy(nativeNs = System.nanoTime() - began)
+    }
+
+    internal fun rawSignature(bytes: ByteArray, windows: List<StackPictureWindow>, deadline: Long): String =
+        DataInputStream(bytes.inputStream()).use { parse(it, windows, deadline).rawHash }
+GA_DIRECT_AVC_URI_READER_END */
+
+/* GA_DIRECT_AVC_URI_CONTROLS_BEGIN
+    private fun descriptorControls(files: List<MediaFile>) = runBlocking {
+        val reader = CloudDirectAvcAndroidTest()
+        val windows = listOf(StackPictureWindow(10_000_000L, 11_000_000L))
+        fun deadline() = System.nanoTime() + 10_000_000_000L
+        suspend fun signature(file: MediaFile) =
+            reader.readUri(context, Uri.parse(file.sourcePath), windows, deadline()).rawHash
+        val actual = signature(files.first())
+        check(signature(files.first().copy(name = "same-display-name.mp4")) == actual)
+        check(signature(files[4].copy(name = "same-display-name.mp4")) != actual)
+        val resolver = context.contentResolver
+        val src = Uri.parse(files.first().sourcePath)
+        // A test of Android's sub-file descriptor contract, after all timed measurements.
+        val envelope = java.io.File.createTempFile("ga-range-", ".bin", context.cacheDir)
+        try {
+            val length = envelope.outputStream().use { out ->
+                out.write(ByteArray(4093) { 0x5a.toByte() })
+                val count = requireNotNull(resolver.openInputStream(src)).use { it.copyTo(out) }
+                out.write(ByteArray(997) { 0x51.toByte() })
+                count
+            }
+            suspend fun slice(start: Long, size: Long,
+                    stop: java.util.function.BooleanSupplier = java.util.function.BooleanSupplier { false }): ByteArray? {
+                val fd = ParcelFileDescriptor.open(envelope, ParcelFileDescriptor.MODE_READ_ONLY)
+                return android.content.res.AssetFileDescriptor(fd, start, size).use {
+                    CloudUriAvc.fromAsset(it, windows, deadline(), stop)
+                }
+            }
+            check(reader.rawSignature(requireNotNull(slice(4093, length)), windows, deadline()) == actual)
+            check(slice(4093, 32) == null)
+            check(slice(0, 4093) == null)
+            val polls = AtomicInteger()
+            check(slice(4093, length, java.util.function.BooleanSupplier { polls.incrementAndGet() >= 2 }) == null && polls.get() >= 2)
+        } finally { check(envelope.delete()) }
+        val pipe = ParcelFileDescriptor.createPipe()
+        pipe[1].use {
+            android.content.res.AssetFileDescriptor(pipe[0], 0, -1).use { asset ->
+                check(CloudUriAvc.fromAsset(asset, windows, deadline()) == null)
+            }
+        }
+        check(CloudUriAvc.read(resolver, src, windows, System.nanoTime() - 1) == null)
+        val missing = android.content.ContentUris.withAppendedId(
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), Long.MAX_VALUE)
+        check(CloudUriAvc.read(resolver, missing, windows, deadline()) == null)
+        Log.i(tag, "STACK_URI_CONTROLS aliasSame=true duplicateNameDifferent=true sliceExact=true " +
+            "truncatedRefused=true wrongRangeRefused=true cancelRefused=true pipeRefused=true expiredRefused=true missingRefused=true")
+    }
+GA_DIRECT_AVC_URI_CONTROLS_END */

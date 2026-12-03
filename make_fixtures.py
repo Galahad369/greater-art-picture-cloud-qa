@@ -1834,6 +1834,147 @@ cleanup:
 """
 
 
+def descriptor_avc_source():
+    """Change only input/output transport. Keep P57's decoder, windows and samples."""
+    source = DIRECT_AVC_SOURCE
+    def once(old, new):
+        nonlocal source
+        if source.count(old) != 1:
+            raise ValueError("Descriptor adapter no longer matches the archived reader: " + old)
+        source = source.replace(old, new, 1)
+    once("static int tagged_time", r"""
+#include <jni.h>
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <libavutil/mem.h>
+
+// One call on one private analysis thread. Never change app stdout or open a path.
+struct ga_slice {
+    int fd;
+    int64_t start, length, pos, deadline, next_check;
+    JNIEnv *env;
+    jobject cancel;
+    jmethodID cancelled;
+    int stopped;
+    AVIOContext *io;
+    uint8_t *output;
+    size_t used, capacity;
+};
+static _Thread_local struct ga_slice *active;
+static int stop_requested(void *opaque) {
+    struct ga_slice *s = opaque;
+    int64_t t = now_ns();
+    if (t >= s->deadline) s->stopped = 1;
+    if (!s->stopped && t >= s->next_check) {
+        s->next_check = t + 8000000;
+        if ((*s->env)->CallBooleanMethod(s->env, s->cancel, s->cancelled) ||
+            (*s->env)->ExceptionCheck(s->env)) s->stopped = 1;
+    }
+    return s->stopped;
+}
+static int slice_read(void *opaque, uint8_t *dst, int count) {
+    struct ga_slice *s = opaque;
+    if (stop_requested(s)) return AVERROR_EXIT;
+    int64_t left = s->length - s->pos;
+    if (!left) return AVERROR_EOF;
+    ssize_t n;
+    do { n = pread(s->fd, dst, left < count ? (size_t)left : (size_t)count, s->start + s->pos); }
+    while (n < 0 && errno == EINTR && !stop_requested(s));
+    if (n <= 0) return n == 0 ? AVERROR_EOF : AVERROR(errno);
+    s->pos += n;
+    return (int)n;
+}
+static int64_t slice_seek(void *opaque, int64_t offset, int whence) {
+    struct ga_slice *s = opaque;
+    if (stop_requested(s)) return AVERROR_EXIT;
+    whence &= ~AVSEEK_FORCE;
+    if (whence == AVSEEK_SIZE) return s->length;
+    int64_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? s->pos :
+                   whence == SEEK_END ? s->length : -1;
+    if (base < 0 || offset < -base || offset > s->length - base) return AVERROR(EINVAL);
+    return s->pos = base + offset;
+}
+static int slice_open(AVFormatContext **input, const AVInputFormat *format) {
+    struct ga_slice *s = active;
+    *input = avformat_alloc_context();
+    if (!*input) return AVERROR(ENOMEM);
+    unsigned char *buf = av_malloc(32768);
+    if (!buf) return AVERROR(ENOMEM);
+    s->io = avio_alloc_context(buf, 32768, 0, s, slice_read, NULL, slice_seek);
+    if (!s->io) { av_free(buf); return AVERROR(ENOMEM); }
+    (*input)->pb = s->io;
+    (*input)->flags |= AVFMT_FLAG_CUSTOM_IO;
+    (*input)->interrupt_callback = (AVIOInterruptCB){stop_requested, s};
+    // MP4 data references must stay inside the supplied descriptor.
+    AVDictionary *options = NULL;
+    av_dict_set(&options, "enable_drefs", "0", 0);
+    int rc = avformat_open_input(input, NULL, format, &options);
+    av_dict_free(&options);
+    return rc;
+}
+static size_t write_result(const uint8_t *bytes, size_t count) {
+    if (count > active->capacity - active->used) return 0;
+    memcpy(active->output + active->used, bytes, count);
+    active->used += count;
+    return count;
+}
+static int tagged_time""")
+    once("fwrite(out, 1, sizeof(out), stdout)", "write_result(out, sizeof(out))")
+    once("fwrite(y, 1, sizeof(y), stdout)", "write_result(y, sizeof(y))")
+    once("fflush(stdout) != 0", "stop_requested(active)")
+    once("int main(int argc", "static int decode_slice(int argc")
+    once("avformat_open_input(&input, argv[1], mov, NULL)", "slice_open(&input, mov)")
+    once("int status = avcodec_receive_frame", "if (stop_requested(active)) return -1;\n        int status = avcodec_receive_frame")
+    once("int read = av_read_frame", "if (stop_requested(active)) goto cleanup;\n            int read = av_read_frame")
+    return source + r"""
+JNIEXPORT jbyteArray JNICALL
+Java_com_local_listentomusic_playback_CloudUriAvc_readSlice(JNIEnv *env, jobject self,
+        jint fd, jlong start, jlong declared, jlongArray times, jlong deadline, jobject cancel) {
+    (void)self;
+    if (active || fd < 0 || start < 0 || declared < -1 || declared == 0 || !times || !cancel ||
+        deadline <= now_ns() || lseek(fd, 0, SEEK_CUR) < 0) return NULL;
+    jsize n = (*env)->GetArrayLength(env, times);
+    if (n < 2 || n > 8 || n % 2) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return NULL;
+    if (declared == -1) {
+        if (!S_ISREG(st.st_mode) || st.st_size <= start) return NULL;
+        declared = st.st_size - start;
+    }
+    if (declared > INT64_MAX - start ||
+        (S_ISREG(st.st_mode) && start + declared > st.st_size)) return NULL;
+    jclass cls = (*env)->GetObjectClass(env, cancel);
+    if (!cls) return NULL;
+    jmethodID method = (*env)->GetMethodID(env, cls, "getAsBoolean", "()Z");
+    if (!method) return NULL;
+    jlong points[8]; char storage[8][32]; char *argv[12] = {"ga", NULL, "1920", "1080"};
+    (*env)->GetLongArrayRegion(env, times, 0, n, points);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    for (int i = 0; i < n; i++) {
+        if (points[i] < 0 || points[i] > 210000000 || ((i & 1) && points[i] <= points[i-1])) return NULL;
+        snprintf(storage[i], sizeof(storage[i]), "%lld", (long long)points[i]);
+        argv[4+i] = storage[i];
+    }
+    struct ga_slice s = {.fd=fd, .start=start, .length=declared, .deadline=deadline,
+        .env=env, .cancel=cancel, .cancelled=method, .capacity=2*1024*1024};
+    if (stop_requested(&s) || !(s.output = malloc(s.capacity))) return NULL;
+    active = &s;
+    int rc = decode_slice(4+n, argv);
+    active = NULL;
+    if (s.io) { av_freep(&s.io->buffer); avio_context_free(&s.io); }
+    jbyteArray out = NULL;
+    if (!rc && !stop_requested(&s)) {
+        out = (*env)->NewByteArray(env, (jsize)s.used);
+        if (out) (*env)->SetByteArrayRegion(env, out, 0, (jsize)s.used, (const jbyte*)s.output);
+    }
+    free(s.output);
+    return out;
+}
+"""
+
+
 def direct_avc_payload(kit, label):
     start, end = f"/* GA_DIRECT_AVC_{label}_BEGIN\n", f"\nGA_DIRECT_AVC_{label}_END */"
     if kit.count(start) != 1 or kit.count(end) != 1:
@@ -1908,6 +2049,30 @@ internal object CloudDirectStackProbe {
     reader = require_replace(reader, "                    outputs++\n",
                              "                    outputs++\n                    onStackOutput?.invoke()\n")
     return decoder, service, reader, direct_avc_payload(kit, "STACK_TEST")
+
+
+def stage_uri_stack(kit, reader, test):
+    def insert(text, anchor, before):
+        if text.count(anchor) != 1:
+            raise ValueError("Stack URI test no longer matches the pinned flow: " + anchor)
+        return text.replace(anchor, before + anchor, 1)
+    reader = insert(reader, "    private fun parse(", direct_avc_payload(kit, "URI_READER") + "\n")
+    test = insert(test, "    private fun fixture(name: String, durationMs: Long)",
+                  direct_avc_payload(kit, "URI_CONTROLS") + "\n")
+    test = insert(test, '        val traceStack = args.getString("gaStackTrace")',
+                  '        check(fadeUi && args.getString("gaStackUri") == "true" && '
+                  '!Environment.isExternalStorageManager() && Process.myUid() == context.applicationInfo.uid)\n')
+    old = 'reader.read("hd/${files[index].name}", windows, deadline.get())'
+    if test.count(old) != 1:
+        raise ValueError("Refusing to stage an unknown or duplicate name-based media route")
+    test = test.replace(old, '''val selected = Uri.parse(file.sourcePath)
+                            check(selected.scheme == "content" && selected.authority == "media")
+                            reader.readUri(context, selected, windows, deadline.get()).also {
+                                Log.i(tag, "STACK_URI_SOURCE index=$index scope=app-media packets=${it.packets} frames=${it.raw}")
+                            }''')
+    test = insert(test, '                    if (scanArm == "decode") saveReplay(replayFile, reads)',
+                  '                    descriptorControls(files)\n')
+    return reader, test
 
 
 def stage_cut_bounds_for_stack(kit, decoder, *, with_fades=False):
@@ -2064,8 +2229,16 @@ def prepare_direct_avc(scratch, android=False, stack=False):
         service = decoder.with_name("PlaybackService.kt")
         decoder_source, service_source, source, test = direct_stack_sources(
             kit, decoder.read_text(encoding="utf-8"), service.read_text(encoding="utf-8"), source)
-        if mode in ("direct-avc-stack-cut-bounds", "direct-avc-stack-soft-match"):
-            decoder_source = stage_cut_bounds_for_stack(kit, decoder_source, with_fades=mode == "direct-avc-stack-soft-match")
+        if mode in ("direct-avc-stack-cut-bounds", "direct-avc-stack-soft-match", "direct-avc-stack-uri"):
+            decoder_source = stage_cut_bounds_for_stack(kit, decoder_source, with_fades=mode != "direct-avc-stack-cut-bounds")
+        if mode == "direct-avc-stack-uri":
+            source, test = stage_uri_stack(kit, source, test)
+            bridge = project / "app/src/debug/java/com/local/listentomusic/playback/CloudUriAvc.kt"
+            bridge.parent.mkdir(parents=True, exist_ok=True)
+            with bridge.open("x", encoding="utf-8") as out:
+                out.write(direct_avc_payload(kit, "URI_BRIDGE"))
+            with (scratch / "direct_uri.c").open("x", encoding="utf-8") as out:
+                out.write(descriptor_avc_source())
         decoder.write_text(decoder_source, encoding="utf-8")
         service.write_text(service_source, encoding="utf-8")
         mode = os.environ.get("GA_PROBE_MODE")
@@ -2104,7 +2277,7 @@ def prepare_direct_avc(scratch, android=False, stack=False):
             for clip, fps, *_ in CADENCE_CASES:
                 filename = f"cadence-{clip}.mp4"
                 verified_stack_remux(assets / "hd" / filename, output / filename, HD[2] * fps, fps=fps)
-        elif mode == "direct-avc-stack-soft-match":
+        elif mode in ("direct-avc-stack-soft-match", "direct-avc-stack-uri"):
             for clip, fps in enumerate((30, 24, 24, 24, 24, 24)):
                 filename = f"editmix-3-{clip}.mp4"
                 verified_stack_remux(assets / "hd" / filename, output / filename, HD[2] * fps, fps=fps)
@@ -2458,7 +2631,9 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
 
 def verify_direct_stack(log):
     lines = log.read_text(encoding="utf-8").splitlines()
-    if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-soft-match":
+    if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-uri":
+        verify_uri_records(lines)
+    if os.environ.get("GA_PROBE_MODE") in ("direct-avc-stack-soft-match", "direct-avc-stack-uri"):
         verify_stack_fades(lines)
         return
     if os.environ.get("GA_PROBE_MODE") != "direct-avc-stack-cut-bounds":
@@ -2562,6 +2737,18 @@ P56_FADE_HASHES = (
     "e8b8bffe4a2007f6c3cf3b07f2f71dd5a0730c69171671a82241b2de6e32f136",
     "23b1671d88bd0b0f324dec67b34999d258aa1e0a311193e544282b78547bfbe2",
 )
+
+
+def verify_uri_records(lines):
+    wanted = [f"STACK_URI_SOURCE index={i} scope=app-media packets={744 if i == 0 else 882} frames={720 if i == 0 else 864}"
+              for i in range(6)]
+    if [line for line in lines if line.startswith("STACK_URI_SOURCE ")] != wanted:
+        raise ValueError("Did not read all six selected Android media descriptors in order")
+    control = ("STACK_URI_CONTROLS aliasSame=true duplicateNameDifferent=true sliceExact=true "
+               "truncatedRefused=true wrongRangeRefused=true cancelRefused=true pipeRefused=true expiredRefused=true missingRefused=true")
+    if [line for line in lines if line.startswith("STACK_URI_CONTROLS ")] != [control]:
+        raise ValueError("Missing or failed Android descriptor boundary controls")
+    print("STACK_URI_ACCEPT sources=6 exactRanges=true refusalControls=true shellSource=false", flush=True)
 
 
 def verify_stack_fades(lines):

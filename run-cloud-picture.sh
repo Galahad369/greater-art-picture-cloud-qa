@@ -41,6 +41,7 @@ case "$mode" in
   direct-avc-stack-ui) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-cut-bounds) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-soft-match) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  direct-avc-stack-uri) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-jank) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-scan) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-controls) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
@@ -265,7 +266,7 @@ if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decode
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
   if [[ $mode == direct-avc-stack-cut-bounds ]]; then
     python3 -B "$kit/make_fixtures.py" --cadence-fixtures "$test_assets/hd"
-  elif [[ $mode == direct-avc-stack-soft-match ]]; then
+  elif [[ $mode == direct-avc-stack-soft-match || $mode == direct-avc-stack-uri ]]; then
     python3 -B "$kit/make_fixtures.py" --edit-holdout "$test_assets/hd"
   fi
   sha256sum "$test_assets/hd/"*.mp4
@@ -300,7 +301,7 @@ if [[ $mode == decoder-complete-quick || $mode == decoder-platform-workers || $m
 fi
 if [[ $direct_android != off ]]; then
   # Official FFmpeg n8.0.3, locked to the commit, and the Android NDK.
-  # The helper is installed only under /data/local/tmp on this runner's AVD.
+  # The descriptor variant packages its reader in the test build, with no shell copy.
   ffmpeg_commit=8ae0b34901ba60a802f183ee75a250a9fc3e09a5
   ndk=28.2.13676358
   toolchain="$sdk/ndk/$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -335,11 +336,13 @@ if [[ $direct_android != off ]]; then
   printf 'DIRECT_AVC_TOOLCHAIN ffmpeg=%s ndk=%s target=x86_64-linux-android26\n' "$ffmpeg_commit" "$ndk"
   (
     cd "$scratch/ffmpeg"
+    io_flags=(--enable-protocol=file)
+    if [[ $mode == direct-avc-stack-uri ]]; then io_flags=(--enable-pic --disable-protocols); fi
     ./configure --prefix="$scratch/native" --target-os=android --arch=x86_64 --enable-cross-compile \
       --cc="$android_cc" --ar="$toolchain/llvm-ar" --nm="$toolchain/llvm-nm" \
       --ranlib="$toolchain/llvm-ranlib" --strip="$toolchain/llvm-strip" \
       --disable-autodetect --disable-doc --disable-debug --disable-programs --disable-network \
-      --disable-everything --enable-protocol=file --enable-demuxer=mov --enable-decoder=h264 \
+      --disable-everything "${io_flags[@]}" --enable-demuxer=mov --enable-decoder=h264 \
       --enable-pthreads --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample \
       --enable-static --disable-shared
     make -s -j"$(nproc)"
@@ -352,10 +355,20 @@ if [[ $direct_android != off ]]; then
     avc_verify=(--direct-avc-low-cpu)
   fi
   printf 'DIRECT_AVC_PROFILE=%s\n' "$direct_android"
-  "$android_cc" -O3 -Wall -Wextra -Werror "${avc_flags[@]}" -I"$scratch/native/include" "$scratch/direct_avc.c" \
-    -L"$scratch/native/lib" -lavformat -lavcodec -lavutil -lm -ldl -o "$scratch/direct-avc"
-  sha256sum "$scratch/direct_avc.c" "$scratch/direct-avc" \
-    "$(dirname -- "$test_source")/CloudDirectAvcAndroidTest.kt" "$test_assets/hd/edited-offsets.mp4"
+  if [[ $mode == direct-avc-stack-uri ]]; then
+    jni="$android_project/app/src/debug/jniLibs/x86_64"
+    mkdir -p "$jni"
+    [[ ! -e "$jni/libga_uri.so" ]]
+    "$android_cc" -O3 -fPIC -shared -Wall -Wextra -Werror "${avc_flags[@]}" -I"$scratch/native/include" \
+      "$scratch/direct_uri.c" -L"$scratch/native/lib" -lavformat -lavcodec -lavutil -lm -ldl \
+      -Wl,--no-undefined,--exclude-libs,ALL,-z,max-page-size=16384,-soname,libga_uri.so -o "$jni/libga_uri.so"
+    sha256sum "$scratch/direct_uri.c" "$jni/libga_uri.so"
+  else
+    "$android_cc" -O3 -Wall -Wextra -Werror "${avc_flags[@]}" -I"$scratch/native/include" "$scratch/direct_avc.c" \
+      -L"$scratch/native/lib" -lavformat -lavcodec -lavutil -lm -ldl -o "$scratch/direct-avc"
+    sha256sum "$scratch/direct_avc.c" "$scratch/direct-avc"
+  fi
+  sha256sum "$(dirname -- "$test_source")/CloudDirectAvcAndroidTest.kt" "$test_assets/hd/edited-offsets.mp4"
 fi
 if [[ $mode == stack-flow || $mode == wider-user-flow ]]; then
   stage=--prepare-stack-flow
@@ -383,6 +396,10 @@ sha256sum "$test_assets/"*.mp4
   bash ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
 )
 sha256sum "$apk" "$test_apk"
+if [[ $mode == direct-avc-stack-uri ]]; then
+  unzip -Z1 "$apk" | grep -Fx 'lib/x86_64/libga_uri.so'
+  unzip -p "$apk" lib/x86_64/libga_uri.so | sha256sum
+fi
 fi
 
 if [[ ! -f "$sdk/system-images/android-36/google_apis/x86_64/package.xml" ]]; then
@@ -475,13 +492,21 @@ echo "SYNTHETIC_CLOUD_SMOKE_PASS (not the owned A55 and not an optimized APK ver
 if [[ $direct_android != off ]]; then
   guest=/data/local/tmp/ga-direct-avc
   direct_probe=com.local.listentomusic.playback.CloudDirectAvcAndroidTest
-  "$adb" -s "$serial" shell "command -v timeout && mkdir '$guest' && mkdir '$guest/hd' '$guest/small'"
-  "$adb" -s "$serial" push "$scratch/direct-avc" "$guest/direct-avc"
-  [[ $("$adb" -s "$serial" shell "sha256sum '$guest/direct-avc'" | cut -d' ' -f1) == $(sha256sum "$scratch/direct-avc" | cut -d' ' -f1) ]]
-  "$adb" -s "$serial" shell "chmod 700 '$guest/direct-avc'"
+  if [[ $mode == direct-avc-stack-uri ]]; then
+    "$adb" -s "$serial" shell "test ! -e '$guest'"
+    installed=$("$adb" -s "$serial" shell pm path com.local.listentomusic | tr -d '\r' | sed -n 's/^package://p')
+    [[ -n $installed && $("$adb" -s "$serial" shell sha256sum "$installed" | awk '{print $1}') == $(sha256sum "$apk" | awk '{print $1}') ]]
+  else
+    "$adb" -s "$serial" shell "command -v timeout && mkdir '$guest' && mkdir '$guest/hd' '$guest/small'"
+    "$adb" -s "$serial" push "$scratch/direct-avc" "$guest/direct-avc"
+    [[ $("$adb" -s "$serial" shell "sha256sum '$guest/direct-avc'" | cut -d' ' -f1) == $(sha256sum "$scratch/direct-avc" | cut -d' ' -f1) ]]
+    "$adb" -s "$serial" shell "chmod 700 '$guest/direct-avc'"
+  fi
   if [[ $direct_android == stack-ui ]]; then
     stack_names=(reference shift-500ms shift-250ms unrelated shift-1000ms shift-1500ms)
-    if [[ $mode == direct-avc-stack-cut-bounds ]]; then
+    if [[ $mode == direct-avc-stack-uri ]]; then
+      stack_names=()
+    elif [[ $mode == direct-avc-stack-cut-bounds ]]; then
       stack_names=(cadence-0 cadence-1 cadence-2 cadence-5 cadence-3 cadence-4)
     elif [[ $mode == direct-avc-stack-soft-match ]]; then
       stack_names=(editmix-3-0 editmix-3-1 editmix-3-2 editmix-3-3 editmix-3-4 editmix-3-5)
@@ -517,6 +542,10 @@ if [[ $direct_android != off ]]; then
       run_stack stack-cut-bounds -e gaStackCutBounds true
     elif [[ $mode == direct-avc-stack-soft-match ]]; then
       run_stack stack-soft-match -e gaStackSoftMatch true
+    elif [[ $mode == direct-avc-stack-uri ]]; then
+      run_stack stack-selected-uri -e gaStackSoftMatch true -e gaStackUri true
+      "$adb" -s "$serial" shell "test ! -e '$guest'"
+      echo "STACK_URI_SHELL_SOURCE absentBeforeAndAfter=true"
     elif [[ $mode == direct-avc-stack-jank ]]; then
       run_stack stack-jank-close -e gaStackJankArm close
       run_stack stack-jank-apply -e gaStackJankArm apply
