@@ -3439,13 +3439,13 @@ def run_optimized_play(adb_and_serial):
         inbox.put(None)
     threading.Thread(target=drain, daemon=True).start()
     try:
-        launch = ("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg)
-        resolved = call("shell", "cmd", "package", "resolve-activity", "--brief", *launch).splitlines()
+        intent = ("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER")
+        resolved = call("shell", "cmd", "package", "resolve-activity", "--brief", *intent, "-p", pkg).splitlines()
         expected = {pkg + "/.LauncherActivity", pkg + "/" + pkg + ".LauncherActivity"}
         if not resolved or resolved[-1].strip() not in expected:
             raise ValueError("The installed package has no matching public launcher")
         try:
-            status = call("shell", "am", "start", "-W", *launch)
+            status = call("shell", "am", "start", "-W", *intent, "-n", resolved[-1].strip(), "-f", "0x10200000")
             if "Status: ok" not in status.splitlines():
                 raise ValueError(f"Missing launch confirmation: {status.strip()[:600]}")
         except (RuntimeError, subprocess.TimeoutExpired, ValueError):
