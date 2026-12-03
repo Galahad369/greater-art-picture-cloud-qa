@@ -42,6 +42,7 @@ on:
           - direct-avc-stack-trace
           - direct-avc-stack-steady
           - optimized-stack-play
+          - optimized-stack-redraw
           - launcher-only
           - wider-reuse
           - wider-partial

@@ -4041,6 +4041,142 @@ def prepare_optimized_play(scratch):
         raise ValueError("The disposable source differs outside the observation hooks and generated fixtures")
 
 
+    if os.environ.get("GA_STACK_REDRAW") == "1":
+        code = module / "src/main/java/com/local/listentomusic"
+        changed = stack_redraw_sources({key: (code / key).read_text(encoding="utf-8") for key in REDRAW_PATHS})
+        for key, source in changed.items():
+            (code / key).write_text(source, encoding="utf-8")
+        added = {kotlin + key for key in REDRAW_PATHS}
+        status = subprocess.check_output(["git", "-C", root, "status", "--porcelain", "--untracked-files=all"], text=True)
+        if {line[3:] for line in status.splitlines()} != allowed | added:
+            raise ValueError("Changed files outside the hosted redraw measurement")
+
+
+REDRAW_PATHS = ("ui/GreaterArtApp.kt", "ui/StackScreen.kt", "ui/components/AppBackground.kt", "playback/CloudOptimizedPlay.kt")
+
+
+def stack_redraw_sources(inputs):
+    """Only for an ephemeral R8 build. Both arms use the same immutable observer modifiers."""
+    files = dict(inputs)
+    shell, stack, bg, driver = REDRAW_PATHS
+    node = "com.local.listentomusic.playback.CloudOptimizedPlay"
+    def edit(key, old, new):
+        if files[key].count(old) != 1:
+            raise ValueError(f"Stack redraw source anchor changed: {key} {old[:48]}")
+        files[key] = files[key].replace(old, new)
+    def side(key, anchor, index):
+        edit(key, anchor, f"    androidx.compose.runtime.SideEffect {{ {node}.hit({index}) }}\n" + anchor)
+    side(shell, "    val library by viewModel.library.collectAsStateWithLifecycle()", 0)
+    edit(stack, "    val session by StackPlayback.state.collectAsStateWithLifecycle()", f"""    val separated = {node}.isolate.value
+    androidx.compose.runtime.SideEffect {{ {node}.hit(1); {node}.layerApplied = separated }}
+    val session by StackPlayback.state.collectAsStateWithLifecycle()""")
+    edit(stack, 'Modifier.fillMaxSize().inspectElement("STACK_SCREEN",',
+         f'Modifier.fillMaxSize().then(if (separated) {node}.separatePanel else {node}.panel).inspectElement("STACK_SCREEN",')
+    side(stack, "    val path = slot.file.path\n    val rowColor", 2)
+    edit(stack, '.inspectElement("STACK_TRACK_ROW", slot.file.name)', f'.then({node}.row).inspectElement("STACK_TRACK_ROW", slot.file.name)')
+    side(bg, "    val scrolling = listScrolling?.value ?: false", 3)
+    edit(bg, "Box(modifier.fillMaxSize().graphicsLayer())", f"Box(modifier.fillMaxSize().graphicsLayer().then({node}.backdrop))")
+    anchor = "        update = { view ->\n            view.resizeMode = when (scaleMode)"
+    # The file has two AndroidViews; instrument the primary lease only.
+    first, sep, tail = files[bg].partition("internal fun PrimaryVideoBackground(")
+    primary, end, rest = tail.partition("private fun BackgroundVideo(")
+    if not sep or not end or primary.count(anchor) != 1:
+        raise ValueError("Native primary background anchor changed")
+    files[bg] = first + sep + primary.replace(anchor, anchor.replace("            view.resizeMode", f"            {node}.hit(4)\n            view.resizeMode")) + end + rest
+    edit(driver, "import android.content.ContentValues", """import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.graphicsLayer
+import java.util.concurrent.atomic.AtomicLongArray
+import android.content.ContentValues""")
+    edit(driver, "    var stackVisible = false", """    val isolate = androidx.compose.runtime.mutableStateOf(false)
+    var layerApplied = false
+    private val hits = AtomicLongArray(8)
+    fun hit(id: Int) { hits.incrementAndGet(id) }
+    // Count actual CPU-side display-list recording, not GPU composition or physical presentation.
+    val panel = Modifier.drawWithContent { hit(5); drawContent() }
+    val separatePanel = Modifier.graphicsLayer().then(panel)
+    val row = Modifier.drawWithContent { hit(6); drawContent() }
+    val backdrop = Modifier.drawWithContent { hit(7); drawContent() }
+    private fun counts() = LongArray(hits.length()) { hits.get(it) }
+    var stackVisible = false""")
+    edit(driver, "                    val start = at(10_000)\n                    val middle = at(15_000)\n                    val end = at(20_000)", """                    val calibrated = counts()
+                    Log.i(TAG, "OPT_PROBES initial=" + calibrated.joinToString(","))
+                    check(calibrated.all { it > 0 }) { "unobserved initial composition, AndroidView update or first draw" }
+                    for ((i, separate) in listOf(false, true, true, false).withIndex()) {
+                    isolate.value = separate
+                    if (i > 0) {
+                        val seek = SystemClock.elapsedRealtime()
+                        StackPlayback.seek(1_000)
+                        withTimeout(15_000) { while (!ready() || player.currentPosition !in 900L..4_000L || previousFrame.get() <= seek) delay(50) }
+                    }
+                    val start = at(10_000)
+                    check(layerApplied == separate)
+                    val ca = counts()
+                    val end = at(15_000)
+                    val cb = counts()
+                    check(layerApplied == separate)
+                    val delta = cb.indices.joinToString(",") { (cb[it] - ca[it]).toString() }
+                    Log.i(TAG, "OPT_DRAW i=$i separate=$separate lease=$lease counts=$delta")""")
+    edit(driver, "listOf(start to middle, middle to end).forEachIndexed { i, (a, b) ->", "run { val a = start; val b = end")
+    edit(driver, "synchronized(metrics) { metrics.toList() }", "synchronized(metrics) { metrics.toList().also { metrics.clear() } }")
+    edit(driver, '                    Log.i(TAG, "OPT_DONE voices=6', '                    }\n                    Log.i(TAG, "OPT_DONE voices=6')
+    return files
+
+
+def check_redraw_play(lines):
+    def records(tag):
+        return [dict(t.split("=", 1) for t in row.split()[1:]) for row in lines if row.startswith(tag + " ")]
+    ready, = records("OPT_READY")
+    start, = records("OPT_PLAY")
+    done, = records("OPT_DONE")
+    probe, = records("OPT_PROBES")
+    if (ready != dict(sources="6", width="1920", height="1080", rates="30,24,24,24,24,24") or
+            start != dict(voices="6", playing="true", offsetsSeeded="true", warmMs="30000") or
+            done != dict(voices="6", scans="0", geometry="1920x1080", nativeFps="30", speed="1", focus="stack")):
+        raise ValueError("Wrong optimized scene, voices, or quality")
+    counts = lambda v: [int(x) for x in v.split(",")]
+    initial = counts(probe["initial"])
+    windows, draws = records("OPT_WINDOW"), records("OPT_DRAW")
+    if len(initial) != 8 or min(initial) <= 0 or len(windows) != 4 or len(draws) != 4:
+        raise ValueError("Incomplete redraw calibration or comparison")
+    phases = [r.split(" ", 1)[0] for r in lines if r.startswith(("OPT_DRAW ", "OPT_WINDOW "))]
+    if phases != ["OPT_DRAW","OPT_WINDOW"] * 4:
+        raise ValueError("Out-of-order windows")
+    if len({w["hz"] for w in windows}) != 1 or len({d["lease"] for d in draws}) != 1 or int(draws[0]["lease"]) < 0:
+        raise ValueError("Changed surface or display")
+    layer, stats = (False, True, True, False), []
+    for i, (draw, window) in enumerate(zip(draws, windows)):
+        c = counts(draw["counts"])
+        w = {key:int(v) for key,v in window.items() if key != "hz"}
+        hz = float(window["hz"])
+        if (w["i"] != i or draw["i"] != str(i) or draw["separate"] != str(layer[i]).lower() or
+            len(c) != 8 or min(c) < 0 or not 30 <= hz <= 240 or abs(w["from"]-10_000)>250 or
+            abs(w["to"]-15_000)>250 or abs(w["ms"]-5000)>250 or min(w["pause"],w["buffer"],w["gaps"],w["drops"],w["render"])<0 or
+            w["frames"]<12 or w["missing"]!=0 or not 0<=w["late"]<=w["frames"] or w["p50"]>w["p95"] or w["budget"]<=0):
+            raise ValueError("Invalid fixed-scene frame or foreground counters")
+        native = (9*w["ms"] <= 10*(w["to"]-w["from"]) <= 11*w["ms"] and w["render"]*1000>=28*w["ms"] and
+                  w["drops"]*20<=w["render"]+w["drops"] and w["gaps"]==w["pause"]==w["buffer"]==0)
+        quiet = (w["frames"]>=90 and w["late"]*10<=w["frames"] and w["p50"]<=0 and abs(w["budget"]-1e9/hz)<=2e6)
+        stats.append((w, c, native, quiet))
+        print(f"REDRAW_RESULT arm={i} layer={layer[i]} frames={w['frames']} late={w['late']} native={native} quiet={quiet} "
+              f"shellCommits={c[0]} stackCommits={c[1]} rowCommits={c[2]} backgroundCommits={c[3]} "
+              f"nativeViewUpdates={c[4]} stackDraw={c[5]} rowDraw={c[6]} backgroundDraw={c[7]}", flush=True)
+    candidates = []
+    for aa, bb in ((0,1),(3,2)):
+        a, ca, na, _ = stats[aa]; b, cb, nb, _ = stats[bb]
+        matched = (na and nb and abs(a["budget"]-b["budget"])<=2_000_000 and abs(a["ms"]-b["ms"])<=250)
+        gain = a["late"]/a["frames"]-b["late"]/b["frames"]
+        halved = ca[5]>=10 and cb[5]*2<=ca[5]
+        supports = matched and halved and gain>=.10 and a["p50"]-b["p50"]>=3_000_000
+        candidates.append(supports)
+        print(f"REDRAW_PAIR order={aa},{bb} comparable={matched} lateDifferencePoints={gain*100:.2f} "
+              f"medianOverrunImprovementMs={(a['p50']-b['p50'])/1e6:.2f} panelDrawHalved={halved} supports={supports}", flush=True)
+    print(f"REDRAW_CONCLUSION twoPairsSupportLayer={all(candidates)} "
+          f"absoluteQuietAll={all(x[3] for x in stats)} fullRateAll={all(x[2] for x in stats)}", flush=True)
+    if not all(x[2] and x[3] for x in stats):
+        raise ValueError("Redraw observation complete; unchanged full-rate and absolute quiet UI gates did not all pass")
+
+
 def check_optimized_play(lines):
     def records(tag):
         return [dict(token.split("=", 1) for token in row.split()[1:]) for row in lines if row.startswith(tag + " ")]
@@ -4167,7 +4303,10 @@ def run_optimized_play(adb_and_serial):
             if row.startswith("OPT_DONE"):
                 if not tapped:
                     raise ValueError("Stack did not open through its normal tab")
-                check_optimized_play(lines)
+                if os.environ.get("GA_STACK_REDRAW") == "1":
+                    check_redraw_play(lines)
+                else:
+                    check_optimized_play(lines)
                 return
     finally:
         stream.terminate()

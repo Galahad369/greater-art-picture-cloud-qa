@@ -20,6 +20,11 @@ test_apk="$android_project/app/build/outputs/apk/androidTest/debug/app-debug-and
 component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
+export GA_STACK_REDRAW=0
+if [[ $mode == optimized-stack-redraw ]]; then
+  export GA_STACK_REDRAW=1
+  mode=optimized-stack-play
+fi
 cold_cost=false
 if [[ $mode == direct-avc-stack-cold-cost ]]; then
   cold_cost=true
