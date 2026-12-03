@@ -35,6 +35,7 @@ on:
           - direct-avc-luma-screen
           - direct-avc-stack-cold-cost
           - direct-avc-stack-frame-events
+          - direct-avc-distinctive-clip
           - direct-avc-stack-jank
           - direct-avc-stack-scan
           - direct-avc-stack-controls

@@ -20,6 +20,12 @@ test_apk="$android_project/app/build/outputs/apk/androidTest/debug/app-debug-and
 component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
+clue_check=false
+if [[ $mode == direct-avc-distinctive-clip ]]; then
+  clue_check=true
+  mode=direct-avc-soft-match
+  export GA_PROBE_MODE="$mode"
+fi
 export GA_STACK_REDRAW=0
 if [[ $mode == optimized-stack-redraw ]]; then
   export GA_STACK_REDRAW=1
@@ -185,12 +191,20 @@ if [[ $mode == direct-avc-host || $mode == direct-avc-cadence || $mode == direct
   export GA_DIRECT_AVC_SCRATCH="$scratch"
   read -r -a av_cflags <<< "$(pkg-config --cflags libavformat libavcodec libavutil)"
   read -r -a av_libs <<< "$(pkg-config --libs libavformat libavcodec libavutil)"
+  if [[ $clue_check == true ]]; then
+    test -c /dev/kvm
+    av_cflags+=(-DGA_DIRECT_AVC_LOW_CPU=1)
+  fi
   cc -O3 -Wall -Wextra -Werror "${av_cflags[@]}" "$scratch/direct_avc.c" "${av_libs[@]}" -o "$scratch/direct-avc"
   sha256sum "$scratch/direct_avc.c" "$scratch/direct-avc" "$scratch/hd/"*.mp4
   pkg-config --modversion libavcodec
   native_test='greater-art/app/src/test/java/com/local/listentomusic/playback/CloudDirectAvcTest.kt'
   [[ $(git -C "$source_root" status --porcelain --untracked-files=all) == "?? $native_test" ]]
   sha256sum "$source_root/$native_test"
+  if [[ $clue_check == true ]]; then
+    python3 -B "$kit/make_fixtures.py" --clue-benchmark "$scratch"
+    exit 0
+  fi
   (
     cd "$android_project"
     bash ./gradlew :app:testDebugUnitTest --no-daemon \

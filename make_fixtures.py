@@ -2966,6 +2966,132 @@ def cold_cost_stage(scratch):
         path.write_text(body, encoding="utf-8")
 
 
+def clue_frame_errors(reference_pts, target_pts, wanted, actual):
+    """Score displayed frame identity (half-open PTS intervals), not a rounded millisecond tolerance."""
+    points = [t for t in reference_pts if any(a <= t < b for a,b in ((2,4),(24,26),(67,69)))]
+    if (not points or any(not any(a<=t<b for t in points) for a,b in ((2,4),(24,26),(67,69))) or
+            any(b<=a for a,b in zip(target_pts,target_pts[1:]))):
+        raise ValueError("Unusable held-out presentation timestamps")
+    def frame(t):
+        if not target_pts[0] <= t < target_pts[-1]:
+            raise ValueError("Held-out instant outside a known display interval")
+        return bisect_right(target_pts,t)-1
+    changes = [frame(t+actual)-frame(t+wanted) for t in points]
+    return len(points), sum(v!=0 for v in changes), max(map(abs,changes))
+
+
+def clue_benchmark(scratch):
+    if (os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted" or os.environ.get("GITHUB_ACTIONS")!="true" or
+            os.environ.get("GA_PROBE_MODE")!="direct-avc-soft-match" or
+            not scratch.resolve().is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())):
+        raise ValueError("Generated clip experiment belongs on the approved hosted runner")
+    project=Path(os.environ["GITHUB_WORKSPACE"])/"greater-art-source/greater-art"
+    kt=project/"app/src/test/java/com/local/listentomusic/playback/CloudDirectAvcTest.kt"
+    xml=project/"app/build/test-results/testDebugUnitTest/TEST-com.local.listentomusic.playback.CloudDirectAvcTest.xml"
+    suite="com.local.listentomusic.playback.CloudDirectAvcTest"
+    def gradle(methods,env):
+        args=["bash","./gradlew",":app:testDebugUnitTest","--rerun","--no-build-cache","--console=plain"]
+        for name in methods: args.extend(["--tests",name])
+        subprocess.run(args,cwd=project,env=env,check=True,timeout=720)
+        return ET.parse(xml).getroot()
+    # First run the archived scorer and all its original negative controls, without any test edits.
+    env=dict(os.environ,GA_DIRECT_AVC_SCRATCH=str(scratch))
+    gradle([suite,"com.local.listentomusic.playback.StackPictureAlignmentTest"],env)
+    verify_direct_avc(xml)
+    kit=Path(__file__).with_name("CloudPictureProbeTest.kt").read_text(encoding="utf-8")
+    body=kt.read_text(encoding="utf-8")
+    marker="    private fun checkDeadline(deadline: Long)"
+    if body.count(marker)!=1 or "private fun softFit(" not in body:
+        raise ValueError("Unexpected pinned native/scorer test")
+    body=body.replace(marker,direct_avc_payload(kit,"CLUE")+"\n"+direct_avc_payload(kit,"CLUE_HOST")+"\n"+marker,1)
+    kt.write_text(body,encoding="utf-8")
+    print("CLUE_SOURCE compiledFixtureInputSha256="+hashlib.sha256(body.encode()).hexdigest(),flush=True)
+    # This oracle runs outside the matcher and the timed scan. It sees the generator truth; the matcher does not.
+    truth={"3":[0,24000,-18000,None,None],"0":[20000,-20000,None,None,None],"1":[None],"2":[20000],
+           "clean":[500000,250000,None,1000000,1500000],"edit":[None],"wide":[None]}
+    clean=["reference","shift-500ms","shift-250ms","unrelated","shift-1000ms","shift-1500ms"]
+    stamps={}
+    def times(group,i):
+        name=clean[i] if group=="clean" else f"editmix-{group}-{i}"
+        if name not in stamps:
+            path=scratch/"hd"/(name+".mp4")
+            raw=json.loads(subprocess.check_output(["ffprobe","-v","error","-threads","1","-select_streams","v:0",
+                "-show_frames","-show_entries","stream=time_base,width,height:frame=best_effort_timestamp",
+                "-of","json",str(path)],timeout=90))
+            stream,=raw["streams"]
+            if (stream["width"],stream["height"])!=(1920,1080): raise ValueError("Fixture resolution changed")
+            unit=Fraction(stream["time_base"])
+            pts=[int(z["best_effort_timestamp"])*unit for z in raw["frames"]]
+            if len(pts)<72*24 or any(b<=a for a,b in zip(pts,pts[1:])): raise ValueError("Incomplete real frame PTS")
+            stamps[name]=pts
+        return stamps[name]
+    seen_pid=set()
+    def arm(which,kind):
+        tree=gradle([suite+".shortPictureClueProbe"],dict(env,GA_CLUE_ARM=which,GA_CLUE_SET=kind))
+        if tree.get("tests")!="1" or tree.get("errors")!="0" or tree.get("failures")!="0":
+            raise ValueError("Missing actual reference/companion experiment")
+        result=[]
+        faults=[]
+        for line in (tree.findtext("system-out") or "").splitlines():
+            if not line.startswith("CLUE_RUN "): continue
+            print(line,flush=True)
+            row=dict(t.split("=",1) for t in line.split()[1:])
+            g=row["group"]; values=[None if x=="null" else int(x) for x in row["offsetUs"].split(",")]
+            if row["arm"]!=which or len(values)!=len(truth[g]) or not 0<int(row["wallNs"])<=45_000_000_000:
+                raise ValueError("Invalid measurement, incomplete comparison, or timeout")
+            if not 0<int(row["scored"])<=int(row["decoded"])<=int(row["packets"]): raise ValueError("Missing decoder counts")
+            if g=="3":
+                rate=(int(row["playbackLast"])-int(row["playbackFirst"]))*1e9/int(row["wallNs"])
+                print(f"CLUE_HOST_LOAD arm={which} framesPerSecond={rate:.2f} load=independent-1080p30-decode",flush=True)
+                if not 26<=rate<=34: faults.append("host playback load did not stay at the source rate")
+                if which=="baseline" and (values!=[132,24225,-17676,None,None] or int(row["decoded"])!=5154 or int(row["scored"])!=5040):
+                    raise ValueError("Existing six-file scorer or decoded baseline diverged")
+                if which=="clue" and int(row["lead"]) not in (0,1,2): faults.append("no chosen reference clue")
+            for i,(v,wanted) in enumerate(zip(values,truth[g],strict=True),1):
+                if v is None or wanted is None:
+                    if v!=wanted: faults.append(f"{g}/{i}: expected {wanted}, got {v}")
+                    continue
+                bound=0 if g=="clean" else (2000 if wanted==0 else 8000)
+                if abs(v-wanted)>bound: faults.append(f"{g}/{i}: outside original timing bound")
+                ref,other=times(g,0),times(g,i)
+                expected=Fraction(wanted,1_000_000)
+                n,bad,d=clue_frame_errors(ref,other,expected,Fraction(v,1_000_000))
+                period=other[1]-other[0]
+                if any(clue_frame_errors(ref,other,expected,expected+sign*period)!=(n,n,1) for sign in (-1,1)):
+                    raise ValueError("Independent +1/-1 source-frame controls were not caught")
+                print(f"CLUE_TRUTH arm={which} group={g} slot={i} wantedUs={wanted} gotUs={v} "
+                      f"heldout={n} wrong={bad} worstFrames={d} plusMinusOneRejected=true",flush=True)
+                if bad and which=="clue": faults.append(f"{g}/{i}: {bad}/{n} held-out instants select a wrong frame")
+            result.append(row)
+        groups=["3","0","1","2","clean","edit","wide"] if kind=="first" else ["3","3"] if kind=="warm" else ["3"]
+        if [r["group"] for r in result]!=groups or len({r["pid"] for r in result})!=1:
+            raise ValueError("Missing a fixture group or not in one test process")
+        pid=result[0]["pid"]
+        if pid in seen_pid: raise ValueError("Cold processes were reused")
+        seen_pid.add(pid)
+        return result,faults
+    first_base,bad_b=arm("baseline","first")
+    first_clue,bad_c=arm("clue","first")
+    old,new=[int(first_base[0]["wallNs"])],[int(first_clue[0]["wallNs"])]
+    print(f"CLUE_FIRST baselineMs={old[0]/1e6:.2f} candidateMs={new[0]/1e6:.2f} "
+          f"candidateFaults={len(bad_c)} controlFaults={len(bad_b)}",flush=True)
+    if bad_b or bad_c: raise ValueError("First-pair stop; no sweep: "+"; ".join(bad_b+bad_c))
+    for pair in range(1,5):
+        for name,store in ((("clue",new),("baseline",old)) if pair%2 else (("baseline",old),("clue",new))):
+            rows,faults=arm(name,"six")
+            if faults: raise ValueError("Failed cold pair: "+"; ".join(faults))
+            store.append(int(rows[0]["wallNs"]))
+    for name in ("baseline","clue"):
+        rows,faults=arm(name,"warm")
+        if faults: raise ValueError("Warm correctness failure: "+"; ".join(faults))
+        print(f"CLUE_WARM arm={name} repeatedJvmCacheMs={int(rows[1]['wallNs'])/1e6:.2f}",flush=True)
+    gain=100*(1-median(new)/median(old))
+    print(f"CLUE_PAIRED coldProcessPairs=5 storageCache=notFlushed baselineMedianMs={median(old)/1e6:.2f} "
+          f"clueMedianMs={median(new)/1e6:.2f} baselineSlowestMs={max(old)/1e6:.2f} "
+          f"clueSlowestMs={max(new)/1e6:.2f} savingPct={gain:.2f} device=false",flush=True)
+    if gain<20: raise ValueError("Host screen below 20 percent; do not promote on timing")
+
+
 def frame_event_sources(decoder, service, background, test):
     """Passive observers for one cloud-only build. Do not schedule a frame or replace its surface."""
     def once(body, old, new):
@@ -4620,6 +4746,7 @@ def main():
     parser.add_argument("--luma-screen", choices=("first","remaining"), help="Compare native picture evidence and acquisition under a fixed hosted decode load")
     parser.add_argument("--cold-cost-stage", action="store_true", help="Observe the original reader on its own Android thread")
     parser.add_argument("--frame-events-stage", action="store_true", help="Observe drawing, frame release and window times on the hosted runner only")
+    parser.add_argument("--clue-benchmark", action="store_true", help="Compare a distinctive reference clip against full-window Quick on generated media")
     parser.add_argument("--frame-events-report", action="store_true", help="Report clock-matched frame events without claiming physical presentation")
     parser.add_argument("--cold-cost-report", action="store_true", help="Validate the six timing records before interpreting the UI verdict")
     parser.add_argument("--compare-stack-jank", action="store_true", help="Compare Close versus Apply under the same real Stack workload")
@@ -4697,6 +4824,9 @@ def main():
         return
     if args.frame_events_stage:
         frame_events_stage(args.directory)
+        return
+    if args.clue_benchmark:
+        clue_benchmark(args.directory)
         return
     if args.frame_events_report:
         frame_events_report(args.directory.read_text(encoding="utf-8").splitlines())
