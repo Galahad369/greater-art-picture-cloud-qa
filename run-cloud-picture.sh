@@ -22,6 +22,8 @@ probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
 clue_check=false
 export GA_CLUE_EXTENSION=off
+export GA_CLUE_CUT_FADE=off
+if [[ $mode == direct-avc-cut-fade ]]; then export GA_CLUE_CUT_FADE=on; mode=direct-avc-weak-sections; fi
 if [[ $mode == direct-avc-weak-sections ]]; then export GA_CLUE_EXTENSION=on; fi
 if [[ $mode == direct-avc-distinctive-clip || $mode == direct-avc-weak-sections ]]; then
   clue_check=true
