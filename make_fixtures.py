@@ -2966,6 +2966,221 @@ def cold_cost_stage(scratch):
         path.write_text(body, encoding="utf-8")
 
 
+def frame_event_sources(decoder, service, background, test):
+    """Passive observers for one cloud-only build. Do not schedule a frame or replace its surface."""
+    def once(body, old, new):
+        if body.count(old) != 1:
+            raise ValueError("Unexpected frame observer anchor: " + old[:65])
+        return body.replace(old, new, 1)
+    decoder += """
+internal object CloudStackFrameEvents {
+    @Volatile var active = false
+    class Samples {
+        private val data = LongArray(3 * 8192)
+        private var size = 0
+        private var overflow = 0
+        @Synchronized fun record(a: Long, b: Long, c: Long) {
+            if (size + 3 > data.size) { overflow++; return }
+            data[size++] = a; data[size++] = b; data[size++] = c
+        }
+        @Synchronized fun take(): Pair<LongArray, Int> = data.copyOf(size) to overflow
+    }
+    val draws = Samples()
+    val releases = Samples()
+}
+"""
+    playback_frame = "            CloudDirectStackProbe.onFrame?.invoke()"
+    service = once(service, playback_frame, playback_frame + """
+            if (CloudStackFrameEvents.active)
+                CloudStackFrameEvents.releases.record(ptsUs, releaseNs, System.nanoTime())""")
+    background = once(background, "import androidx.compose.ui.Modifier\n", """import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.platform.LocalView
+import com.local.listentomusic.playback.CloudStackFrameEvents
+""")
+    background = once(background, "    val scrolling = listScrolling?.value ?: false", """    val drawView = LocalView.current
+    val observeRecording = remember(drawView) {
+        Modifier.drawWithContent {
+            if (CloudStackFrameEvents.active) {
+                val keyMs = drawView.drawingTime
+                val enter = System.nanoTime()
+                drawContent()
+                CloudStackFrameEvents.draws.record(keyMs, enter, System.nanoTime())
+            } else drawContent()
+        }
+    }
+    val scrolling = listScrolling?.value ?: false""")
+    background = once(background, "Box(modifier.fillMaxSize().graphicsLayer())",
+                      "Box(modifier.fillMaxSize().graphicsLayer().then(observeRecording))")
+    test = once(test, "val gpuNs: Long, val swapNs: Long)", "val gpuNs: Long, val swapNs: Long, val adjustedNs: Long)")
+    test = once(test, "frame.getMetric(FrameMetrics.SWAP_BUFFERS_DURATION))",
+                "frame.getMetric(FrameMetrics.SWAP_BUFFERS_DURATION), frame.getMetric(FrameMetrics.VSYNC_TIMESTAMP))")
+    attach = "            window.addOnFrameMetricsAvailableListener(timing, Handler(worker.looper))"
+    test = once(test, attach, """            periodNs = (1_000_000_000.0 / requireNotNull(window.decorView.display).refreshRate).toLong()
+            CloudStackFrameEvents.active = true
+""" + attach)
+    test = once(test, "        fun attach() = onMain {", """        private var periodNs = 0L
+        private val windows = linkedMapOf<String, Pair<Sample, Sample>>()
+        fun mark(name: String, a: Sample, b: Sample) { check(windows.put(name, a to b) == null) }
+        private fun dumpEvents() {
+            fun emit(kind: String, rows: List<String>, overflow: Int = 0) {
+                Log.i(tag, "STACK_FE_COUNT kind=$kind size=${rows.size} overflow=$overflow")
+                rows.chunked(12).forEachIndexed { index, batch ->
+                    Log.i(tag, "STACK_FE_ROWS kind=$kind seq=$index data=${batch.joinToString(";")}")
+                }
+            }
+            Log.i(tag, "STACK_FE_CLOCK periodNs=$periodNs")
+            for ((name, pair) in windows) {
+                val (a,b) = pair
+                Log.i(tag, "STACK_FE_RANGE phase=$name start=${a.nanos} end=${b.nanos} " +
+                    "lost=${b.counts.missing-a.counts.missing}")
+            }
+            for ((kind, values) in listOf("draw" to CloudStackFrameEvents.draws, "video" to CloudStackFrameEvents.releases)) {
+                val (data, overflow) = values.take()
+                emit(kind, (data.indices step 3).map { "${data[it]},${data[it+1]},${data[it+2]}" }, overflow)
+            }
+            val all = synchronized(metricsLock) { uiTimings.toList() }
+            emit("ui", all.map { "${it.startNs},${it.adjustedNs},${it.budgetNs},${it.totalNs},${it.drawNs},${it.gpuNs}" },
+                 if (all.size >= 8000) 1 else 0)
+            Log.i(tag, "STACK_FE_END")
+        }
+        fun attach() = onMain {""")
+    for anchor, marks in [
+            ("val scanEnd = stats.snapshot()", 'stats.mark("idle", idleStart, scanStart)\n                    stats.mark("scan", scanStart, scanEnd)'),
+            ("val postEnd = stats.snapshot()", 'stats.mark("post", postStart, postEnd)'),
+            ("val settledEnd = stats.snapshot()", 'stats.mark("settled", postEnd, settledEnd)')]:
+        test = once(test, anchor, anchor + "\n                    " + marks)
+    remove = "                    window.removeOnFrameMetricsAvailableListener(timing)"
+    test = once(test, remove, remove + "\n                    CloudStackFrameEvents.active = false")
+    stop = "            } finally { worker.quitSafely() }"
+    test = once(test, stop, """            } finally {
+                CloudStackFrameEvents.active = false
+                worker.quitSafely()
+                worker.join(2000)
+                check(!worker.isAlive) { "Frame event handler did not drain" }
+                dumpEvents()
+            }""")
+    return decoder, service, background, test
+
+
+def frame_events_stage(scratch):
+    if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GA_PROBE_MODE") != "direct-avc-stack-uri"
+            or not scratch.resolve().is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())):
+        raise ValueError("Frame observer is restricted to the hosted selected-file fixture")
+    src = Path(os.environ["GITHUB_WORKSPACE"]) / "greater-art-source/greater-art/app/src"
+    main = src / "main/java/com/local/listentomusic"
+    files = (main/"playback/StackPictureAlign.kt", main/"playback/PlaybackService.kt",
+             main/"ui/components/AppBackground.kt", src/"androidTest/java/com/local/listentomusic/playback/CloudDirectAvcStackTest.kt")
+    bodies = frame_event_sources(*(p.read_text(encoding="utf-8") for p in files))
+    for path, body in zip(files, bodies, strict=True):
+        path.write_text(body, encoding="utf-8")
+
+
+def frame_events_report(lines):
+    """Join on Android's drawing vsync, not on the possibly late callback arrival or frame finish."""
+    payload = {"draw": [], "video": [], "ui": []}
+    declared, windows, period = {}, {}, []
+    chunks = dict.fromkeys(payload, 0)
+    for line in lines:
+        if not line.startswith("STACK_FE_"):
+            continue
+        mark, *parts = line.split()
+        fields = dict(word.split("=", 1) for word in parts)
+        if mark == "STACK_FE_CLOCK":
+            period.append(int(fields["periodNs"]))
+        elif mark == "STACK_FE_RANGE":
+            name = fields["phase"]
+            if name in windows or name not in ("idle", "scan", "post", "settled"):
+                raise ValueError("Unknown or repeated frame-event phase")
+            windows[name] = tuple(int(fields[k]) for k in ("start", "end", "lost"))
+        elif mark == "STACK_FE_COUNT":
+            kind = fields["kind"]
+            if kind not in payload or kind in declared or int(fields["overflow"]):
+                raise ValueError("Frame event stream is duplicate, unknown, or capped")
+            declared[kind] = int(fields["size"])
+        elif mark == "STACK_FE_ROWS":
+            kind = fields["kind"]
+            if kind not in declared or int(fields["seq"]) != chunks[kind]:
+                raise ValueError("Missing or duplicate frame-event chunk")
+            chunks[kind] += 1
+            batch = [tuple(map(int, row.split(","))) for row in fields["data"].split(";")]
+            if not 1 <= len(batch) <= 12 or any(len(row) != (6 if kind == "ui" else 3) for row in batch):
+                raise ValueError("Incomplete frame-event payload")
+            payload[kind].extend(batch)
+    if (lines.count("STACK_FE_END") != 1 or len(period) != 1 or not 4_000_000 <= period[0] <= 43_000_000 or
+            any(declared.get(k) != len(v) or not v for k,v in payload.items())):
+        raise ValueError("Incomplete frame events or no display clock")
+    mandatory = ("idle","scan","post","settled")
+    if list(windows) != list(mandatory[:len(windows)]) or not windows:
+        raise ValueError("Missing scan phase boundaries")
+    ui = sorted(payload["ui"])
+    keys = {}
+    for i,(start,adj,budget,total,draw,gpu) in enumerate(ui):
+        if min(start,adj,budget) <= 0 or total < 0 or adj < start:
+            raise ValueError("Unavailable or invalid FrameMetrics clock")
+        keys.setdefault(adj//1_000_000, []).append(i)
+    adj_sorted = sorted((u[1],i) for i,u in enumerate(ui))
+    ticks = [k for k,_ in adj_sorted]
+    bg, releases, errors, unknown, far = {}, set(), [], [], []
+    for key,enter,exit_ns in payload["draw"]:
+        candidates = keys.get(key, ())
+        if exit_ns < enter:
+            raise ValueError("Inverted drawing interval")
+        if len(candidates) == 1:
+            i = candidates[0]
+            start,adj,_,total,*_ = ui[i]
+            if adj-1_000_000 <= enter <= exit_ns <= start+total+1_000_000:
+                bg.setdefault(i, []).append(exit_ns-enter)
+                continue
+        errors.append(enter)
+    for _,target,cb in payload["video"]:
+        if target <= 0 or abs(target-cb) > 2_000_000_000:
+            unknown.append(cb)
+            continue
+        k = bisect_right(ticks,target)
+        nearby = sorted(set(ticks[max(0,k-1):k+1]), key=lambda v: abs(v-target))
+        if (not nearby or abs(nearby[0]-target)*2 > period[0] or
+                (len(nearby)>1 and abs(nearby[0]-target)==abs(nearby[1]-target)) or
+                len(keys[nearby[0]//1_000_000]) != 1):
+            far.append(target)
+        else:
+            releases.add(keys[nearby[0]//1_000_000][0])
+    def pct(values, percent):
+        return sorted(values)[(len(values)*percent+99)//100-1] if values else None
+    previous = 0
+    for name,(a,b,lost) in windows.items():
+        if not 0 < a < b or a < previous or lost < 0:
+            raise ValueError("Invalid or overlapping measured phases")
+        previous = b
+        ix = [i for i,u in enumerate(ui) if a <= u[0] < b]
+        counts = [sum(a <= t < b for t in seq) for seq in (errors,unknown,far)]
+        matched = sum(len(bg.get(i,())) for i in ix)
+        draw_coverage = matched/(counts[0]+matched) if matched+counts[0] else 0
+        usable = len(ix)>=12 and not lost and draw_coverage>=0.90
+        cells = {}
+        for painted in (False,True):
+            for scheduled in (False,True):
+                cell = [i for i in ix if (i in bg)==painted and (i in releases)==scheduled]
+                diffs = [ui[i][3]-ui[i][2] for i in cell]
+                cells[f"{int(painted)}{int(scheduled)}"] = [len(cell),sum(n>=0 for n in diffs),
+                                                            pct(diffs,50),pct(diffs,95)]
+        # Compare only inside the same phase, release group and nominal deadline in refresh periods.
+        strata = {}
+        for i in ix:
+            key = (round(ui[i][2]/period[0]), i in releases)
+            strata.setdefault(key,[[],[]])[int(i in bg)].append(ui[i][3]-ui[i][2])
+        contrasts = {f"{k[0]}T_release{int(k[1])}":[len(no),len(yes),pct(yes,50)-pct(no,50)]
+                     for k,(no,yes) in strata.items() if usable and min(len(no),len(yes))>=8}
+        costs = [cost for i in ix for cost in bg.get(i,())]
+        print("STACK_EVENT_RESULT",json.dumps(dict(phase=name,frames=len(ix),periodNs=period[0],lost=lost,
+              drawJoined=matched,drawUnmatched=counts[0],releasesUnknown=counts[1],releasesOutside=counts[2],
+              usable=usable,cells=cells,drawCpuWallP95Ns=pct(costs,95),pairedMedianDiffNs=contrasts),
+              sort_keys=True,separators=(",",":")))
+    if list(windows) != list(mandatory):
+        raise ValueError("Only partial phases; the original UI acceptance did not finish")
+
+
 def cold_cost_report(lines):
     seed = [i for i,line in enumerate(lines) if line.startswith("STACK_FADE_SEED ")]
     scans = [i for i,line in enumerate(lines) if line.startswith("STACK_AVC_SCAN ")]
@@ -4404,6 +4619,8 @@ def main():
     parser.add_argument("--verify-edge-apk", action="store_true", help="Check all six P64 fixture hashes inside the built test APK before boot")
     parser.add_argument("--luma-screen", choices=("first","remaining"), help="Compare native picture evidence and acquisition under a fixed hosted decode load")
     parser.add_argument("--cold-cost-stage", action="store_true", help="Observe the original reader on its own Android thread")
+    parser.add_argument("--frame-events-stage", action="store_true", help="Observe drawing, frame release and window times on the hosted runner only")
+    parser.add_argument("--frame-events-report", action="store_true", help="Report clock-matched frame events without claiming physical presentation")
     parser.add_argument("--cold-cost-report", action="store_true", help="Validate the six timing records before interpreting the UI verdict")
     parser.add_argument("--compare-stack-jank", action="store_true", help="Compare Close versus Apply under the same real Stack workload")
     parser.add_argument("--compare-stack-scan", action="store_true", help="Compare live picture acquisition with paced exact-frame replay")
@@ -4477,6 +4694,12 @@ def main():
         return
     if args.cold_cost_stage:
         cold_cost_stage(args.directory)
+        return
+    if args.frame_events_stage:
+        frame_events_stage(args.directory)
+        return
+    if args.frame_events_report:
+        frame_events_report(args.directory.read_text(encoding="utf-8").splitlines())
         return
     if args.cold_cost_report:
         cold_cost_report(args.directory.read_text(encoding="utf-8").splitlines())

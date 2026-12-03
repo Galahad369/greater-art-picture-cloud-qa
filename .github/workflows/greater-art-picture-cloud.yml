@@ -34,6 +34,7 @@ on:
           - direct-avc-stack-edge-observer
           - direct-avc-luma-screen
           - direct-avc-stack-cold-cost
+          - direct-avc-stack-frame-events
           - direct-avc-stack-jank
           - direct-avc-stack-scan
           - direct-avc-stack-controls

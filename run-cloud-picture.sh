@@ -26,7 +26,9 @@ if [[ $mode == optimized-stack-redraw ]]; then
   mode=optimized-stack-play
 fi
 cold_cost=false
-if [[ $mode == direct-avc-stack-cold-cost ]]; then
+frame_events=false
+if [[ $mode == direct-avc-stack-frame-events ]]; then frame_events=true; fi
+if [[ $mode == direct-avc-stack-cold-cost || $frame_events == true ]]; then
   cold_cost=true
   # All existing staging and grading must use the selected-file recipe, including child processes.
   mode=direct-avc-stack-uri
@@ -393,6 +395,7 @@ if [[ $direct_android != off ]]; then
   if [[ $direct_android == stack-ui ]]; then direct_stage=--prepare-direct-avc-stack; fi
   python3 -B "$kit/make_fixtures.py" "$direct_stage" "$scratch"
   if [[ $cold_cost == true ]]; then python3 -B "$kit/make_fixtures.py" --cold-cost-stage "$scratch"; fi
+  if [[ $frame_events == true ]]; then python3 -B "$kit/make_fixtures.py" --frame-events-stage "$scratch"; fi
   if [[ $direct_android == stack-ui ]]; then
     service='greater-art/app/src/main/java/com/local/listentomusic/playback/PlaybackService.kt'
     controller='greater-art/app/src/main/java/com/local/listentomusic/playback/StackAlignmentController.kt'
@@ -401,6 +404,7 @@ if [[ $direct_android != off ]]; then
     git -C "$source_root" apply --recount --directory="$(dirname -- "$controller")" "$scratch/picture-review-guard.patch"
     git -C "$source_root" apply --recount "$scratch/picture-live-transport.patch"
     overlay=("$service" "$controller" "$decoder" "$screen")
+    if [[ $frame_events == true ]]; then overlay+=('greater-art/app/src/main/java/com/local/listentomusic/ui/components/AppBackground.kt'); fi
     if [[ $mode == direct-avc-stack-boundary ]]; then overlay+=("${service%/*}/StackPlaybackCoordinator.kt"); fi
     if [[ $mode == direct-avc-stack-scroll ]]; then
       overlay+=('greater-art/app/src/main/java/com/local/listentomusic/ui/GreaterArtApp.kt'
@@ -647,12 +651,26 @@ if [[ $direct_android != off ]]; then
     elif [[ $cold_cost == true ]]; then
       "$adb" -s "$serial" shell am force-stop com.local.listentomusic
       test_ok=true
+      if [[ $frame_events == true ]]; then
+        "$adb" -s "$serial" logcat -v raw -s 'GA-DirectAvcStack:I' > "$scratch/direct-stream.log" &
+        frame_log_pid=$!
+      fi
       run_test stack-cold-cost 'OK (1 test)' -e class "$flow" -e gaStackSoftMatch true -e gaStackUri true || test_ok=false
-      "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' | tee "$scratch/direct-stack.log"
+      if [[ $frame_events == true ]]; then
+        for _ in {1..25}; do grep -q '^STACK_FE_END' "$scratch/direct-stream.log" && break; sleep 0.2; done
+        kill "$frame_log_pid" 2>/dev/null || true
+        wait "$frame_log_pid" || true
+        tr -d '\r' < "$scratch/direct-stream.log" | tee "$scratch/direct-stack.log"
+      else
+        "$adb" -s "$serial" logcat -d -v raw -s 'GA-DirectAvcStack:I' | tr -d '\r' | tee "$scratch/direct-stack.log"
+      fi
       "$adb" -s "$serial" shell "test ! -e '$guest'"
+      event_ok=true
+      if [[ $frame_events == true ]]; then python3 -B "$kit/make_fixtures.py" --frame-events-report "$scratch/direct-stack.log" || event_ok=false; fi
       python3 -B "$kit/make_fixtures.py" --cold-cost-report "$scratch/direct-stack.log"
       [[ $test_ok == true ]]
       python3 -B "$kit/make_fixtures.py" --verify-direct-avc-stack "$scratch/direct-stack.log"
+      [[ $event_ok == true ]]
       exit 0
     elif [[ $descriptor == true ]]; then
       run_stack stack-selected-uri -e gaStackSoftMatch true -e gaStackUri true
