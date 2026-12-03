@@ -29,6 +29,7 @@ on:
           - direct-avc-stack-cut-bounds
           - direct-avc-stack-soft-match
           - direct-avc-stack-uri
+          - direct-avc-stack-uri-review
           - direct-avc-stack-jank
           - direct-avc-stack-scan
           - direct-avc-stack-controls

@@ -2075,6 +2075,33 @@ def stage_uri_stack(kit, reader, test):
     return reader, test
 
 
+def stage_uri_review_control(kit, test):
+    def once(old, new):
+        nonlocal test
+        if test.count(old) != 1:
+            raise ValueError("Prepared Review control lost an anchor: " + old)
+        test = test.replace(old, new, 1)
+    once("import androidx.compose.ui.test.assertIsDisplayed", "import androidx.compose.ui.test.isDisplayed\nimport androidx.compose.ui.test.assertIsDisplayed")
+    once("                    descriptorControls(files)\n", "")
+    anchor = "            val primary = files.first()"
+    once(anchor, direct_avc_payload(kit, "URI_PREPARED") + anchor)
+    once("reader.readUri(context, selected, windows, deadline.get()).also {",
+         """val cached = prepared.getValue(file.sourcePath)
+                            check(cached.first == windows)
+                            cached.second.copy(nativeNs = 0L, sampleNs = 0L, seekNs = 0L,
+                                demuxNs = 0L, decodeNs = 0L, lumaNs = 0L).also {""")
+    start = "                    for ((file, value) in companions.zip(expected)) {"
+    end = "                    check(offsets() == original && playingAll())"
+    if test.count(start) != 1:
+        raise ValueError("Missing real Review UI")
+    a = test.index(start)
+    b = test.index(end, a)
+    test = test[:a] + direct_avc_payload(kit, "URI_USER_REVIEW") + test[b:]
+    once("                    action.performClick()",
+         "                    action.assertIsDisplayed().performTouchInput { click() }")
+    return test
+
+
 def stage_cut_bounds_for_stack(kit, decoder, *, with_fades=False):
     # Reuse the exact P53 calculation. Replace only its host deadline callback with Android cancellation.
     body = direct_avc_payload(kit, "CUT_BOUNDS").partition("    @Test fun independentCutIntervals")[0]
@@ -2229,10 +2256,12 @@ def prepare_direct_avc(scratch, android=False, stack=False):
         service = decoder.with_name("PlaybackService.kt")
         decoder_source, service_source, source, test = direct_stack_sources(
             kit, decoder.read_text(encoding="utf-8"), service.read_text(encoding="utf-8"), source)
-        if mode in ("direct-avc-stack-cut-bounds", "direct-avc-stack-soft-match", "direct-avc-stack-uri"):
+        if mode in ("direct-avc-stack-cut-bounds", "direct-avc-stack-soft-match", "direct-avc-stack-uri", "direct-avc-stack-uri-review"):
             decoder_source = stage_cut_bounds_for_stack(kit, decoder_source, with_fades=mode != "direct-avc-stack-cut-bounds")
-        if mode == "direct-avc-stack-uri":
+        if mode in ("direct-avc-stack-uri", "direct-avc-stack-uri-review"):
             source, test = stage_uri_stack(kit, source, test)
+            if mode == "direct-avc-stack-uri-review":
+                test = stage_uri_review_control(kit, test)
             bridge = project / "app/src/debug/java/com/local/listentomusic/playback/CloudUriAvc.kt"
             bridge.parent.mkdir(parents=True, exist_ok=True)
             with bridge.open("x", encoding="utf-8") as out:
@@ -2277,7 +2306,7 @@ def prepare_direct_avc(scratch, android=False, stack=False):
             for clip, fps, *_ in CADENCE_CASES:
                 filename = f"cadence-{clip}.mp4"
                 verified_stack_remux(assets / "hd" / filename, output / filename, HD[2] * fps, fps=fps)
-        elif mode in ("direct-avc-stack-soft-match", "direct-avc-stack-uri"):
+        elif mode in ("direct-avc-stack-soft-match", "direct-avc-stack-uri", "direct-avc-stack-uri-review"):
             for clip, fps in enumerate((30, 24, 24, 24, 24, 24)):
                 filename = f"editmix-3-{clip}.mp4"
                 verified_stack_remux(assets / "hd" / filename, output / filename, HD[2] * fps, fps=fps)
@@ -2631,6 +2660,15 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
 
 def verify_direct_stack(log):
     lines = log.read_text(encoding="utf-8").splitlines()
+    if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-uri-review":
+        if [line for line in lines if line.startswith("STACK_URI_PREPARED ")] != [
+                "STACK_URI_PREPARED sources=6 beforeActivity=true duringPlaybackDecodes=0 coldTimingEligible=false"] or [
+                line for line in lines if line.startswith("STACK_URI_VISIBLE ")] != [
+                f"STACK_URI_VISIBLE slot={i} verified=true" for i in range(1, 6)]:
+            raise ValueError("No complete prepared-evidence user-scroll receipt")
+        verify_uri_records(lines)
+        verify_prepared_review(lines)
+        return
     if os.environ.get("GA_PROBE_MODE") == "direct-avc-stack-uri":
         verify_uri_records(lines)
     if os.environ.get("GA_PROBE_MODE") in ("direct-avc-stack-soft-match", "direct-avc-stack-uri"):
@@ -2749,6 +2787,29 @@ def verify_uri_records(lines):
     if [line for line in lines if line.startswith("STACK_URI_CONTROLS ")] != [control]:
         raise ValueError("Missing or failed Android descriptor boundary controls")
     print("STACK_URI_ACCEPT sources=6 exactRanges=true refusalControls=true shellSource=false", flush=True)
+
+
+def verify_prepared_review(lines):
+    # This is a separate control. Never feed cached measurements to the cold Quick grader.
+    def row(label):
+        record, = (line.split()[1:] for line in lines if line.startswith(label + " "))
+        return dict(field.split("=", 1) for field in record)
+    review, receipt, post, scan = map(row, ("STACK_FADE_REVIEW", "STACK_AVC_RECEIPT", "STACK_AVC_POST", "STACK_AVC_SCAN"))
+    proposed = "132,24225,-17676,null,null"
+    if review != {"checkedRows":"5","proposals":proposed,"before":"null,60000,-60000,null,125000,-75000"}:
+        raise ValueError("The five visible timing rows did not match their starting offsets")
+    expected = {"view":"MainActivity","notesScope":"generated","owner":"BACKGROUND","source":"1920x1080","voices":"6",
+                "nativeNs":"0", "packets":"5154","outputs":"5154","scored":"5040",
+                "proposedUs":proposed,"appliedUs":"null,132,24225,-17676,125000,-75000",
+                "evidence":",".join(P56_FADE_HASHES)}
+    if any(receipt.get(k) != v for k,v in expected.items()) or scan["completed"] != "5" or scan["failures"] != "-" or scan["timeout"] != "false":
+        raise ValueError("Prepared Review used different pictures, produced wrong offsets, or changed a rejected slot")
+    recovered = int(receipt["applyToMotionMs"])
+    if (not 0 < recovered <= 3000 or not 0 <= int(post["applyMs"]) - recovered <= 1000 or
+            int(post["applyPause"]) > 1 or int(post["applyPosition"]) < -120 or int(post["postRendered"]) <= 0):
+        raise ValueError("The physical Apply tap did not restore actual Stack video motion")
+    print(f"STACK_URI_REVIEW_ACCEPT checkedRows=5 identicalHashes=6 accepted=3 kept=2 applyToMotionMs={recovered} "
+          "coldScanOrSmoothnessPass=false", flush=True)
 
 
 def verify_stack_fades(lines):

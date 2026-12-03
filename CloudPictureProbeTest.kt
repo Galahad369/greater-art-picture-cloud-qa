@@ -3986,3 +3986,52 @@ GA_DIRECT_AVC_URI_READER_END */
             "truncatedRefused=true wrongRangeRefused=true cancelRefused=true pipeRefused=true expiredRefused=true missingRefused=true")
     }
 GA_DIRECT_AVC_URI_CONTROLS_END */
+
+/* GA_DIRECT_AVC_URI_PREPARED_BEGIN
+            // Separate control: do not grade this warm Review/Apply test as a cold scan.
+            descriptorControls(files)
+            val prepared = runBlocking {
+                val inputReader = CloudDirectAvcAndroidTest()
+                val base = stackPictureWindows(files.first().durationMs * 1_000L, StackPictureSearch.QUICK)
+                files.mapIndexed { index, file ->
+                    val windows = if (index == 0) base else stackPictureCompanionWindows(
+                        base, file.durationMs * 1_000L, StackPictureSearch.QUICK)
+                    val read = inputReader.readUri(context, Uri.parse(file.sourcePath), windows,
+                        System.nanoTime() + 45_000_000_000L)
+                    file.sourcePath to (windows to read)
+                }.toMap()
+            }
+            check(prepared.size == 6)
+            Log.i(tag, "STACK_URI_PREPARED sources=6 beforeActivity=true duringPlaybackDecodes=0 coldTimingEligible=false")
+GA_DIRECT_AVC_URI_PREPARED_END */
+
+/* GA_DIRECT_AVC_URI_USER_REVIEW_BEGIN
+                    // Visit labels in reading order. A semantics object offscreen is not a pass.
+                    fun reveal(tagName: String): SemanticsNodeInteraction {
+                        val node = compose.onNodeWithTag(tagName)
+                        for (attempt in 0..15) {
+                            if (node.isDisplayed()) return node.assertIsDisplayed()
+                            if (attempt < 15) reviewList.performTouchInput {
+                                swipeUp(startY = height * .77f, endY = height * .53f, durationMillis = 310)
+                            }
+                        }
+                        error("Timed Review text not visible after user scroll: $tagName")
+                    }
+                    for ((file, value) in companions.zip(expected)) {
+                        if (value == null) reveal("STACK_ALIGNMENT_REASON_${file.path}")
+                            .assertTextContains("Kept unchanged · Could not establish one consistent picture offset.")
+                        val timing = reveal("STACK_ALIGNMENT_TIMING_${file.path}")
+                        if (value == null) {
+                            timing.assertTextContains("Offset (ms): " + if (file == companions.last()) "-75" else "+125")
+                        } else {
+                            val transition = when (file.path) {
+                                companions[0].path -> "+60 → +0.132"
+                                companions[1].path -> "-60 → +24.225"
+                                companions[2].path -> "+0 → -17.676"
+                                else -> error("Unexpected accepted fade row")
+                            }
+                            timing.assertTextContains("Current → proposed: $transition ms")
+                        }
+                        Log.i(tag, "STACK_URI_VISIBLE slot=${companions.indexOf(file) + 1} verified=true")
+                    }
+GA_DIRECT_AVC_URI_USER_REVIEW_END */

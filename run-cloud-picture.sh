@@ -23,6 +23,7 @@ mode="${GA_PROBE_MODE:-smoke}"
 route_cases=()
 callback_route=off
 direct_android=off
+descriptor=false
 case "$mode" in
   smoke) fixture_options=(); worker_load=off ;;
   workers) fixture_options=(--workers); worker_load=idle ;;
@@ -41,7 +42,7 @@ case "$mode" in
   direct-avc-stack-ui) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-cut-bounds) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-soft-match) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
-  direct-avc-stack-uri) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
+  direct-avc-stack-uri|direct-avc-stack-uri-review) fixture_options=(); worker_load=off; direct_android=stack-ui; descriptor=true ;;
   direct-avc-stack-jank) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-scan) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-controls) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
@@ -266,7 +267,7 @@ if [[ $worker_load == hd-playback || ${#route_cases[@]} -gt 0 || $mode == decode
   python3 -B "$kit/make_fixtures.py" "${hd_options[@]}" "$test_assets/hd"
   if [[ $mode == direct-avc-stack-cut-bounds ]]; then
     python3 -B "$kit/make_fixtures.py" --cadence-fixtures "$test_assets/hd"
-  elif [[ $mode == direct-avc-stack-soft-match || $mode == direct-avc-stack-uri ]]; then
+  elif [[ $mode == direct-avc-stack-soft-match || $descriptor == true ]]; then
     python3 -B "$kit/make_fixtures.py" --edit-holdout "$test_assets/hd"
   fi
   sha256sum "$test_assets/hd/"*.mp4
@@ -337,7 +338,7 @@ if [[ $direct_android != off ]]; then
   (
     cd "$scratch/ffmpeg"
     io_flags=(--enable-protocol=file)
-    if [[ $mode == direct-avc-stack-uri ]]; then io_flags=(--enable-pic --disable-protocols); fi
+    if [[ $descriptor == true ]]; then io_flags=(--enable-pic --disable-protocols); fi
     ./configure --prefix="$scratch/native" --target-os=android --arch=x86_64 --enable-cross-compile \
       --cc="$android_cc" --ar="$toolchain/llvm-ar" --nm="$toolchain/llvm-nm" \
       --ranlib="$toolchain/llvm-ranlib" --strip="$toolchain/llvm-strip" \
@@ -355,7 +356,7 @@ if [[ $direct_android != off ]]; then
     avc_verify=(--direct-avc-low-cpu)
   fi
   printf 'DIRECT_AVC_PROFILE=%s\n' "$direct_android"
-  if [[ $mode == direct-avc-stack-uri ]]; then
+  if [[ $descriptor == true ]]; then
     jni="$android_project/app/src/debug/jniLibs/x86_64"
     mkdir -p "$jni"
     [[ ! -e "$jni/libga_uri.so" ]]
@@ -396,7 +397,7 @@ sha256sum "$test_assets/"*.mp4
   bash ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
 )
 sha256sum "$apk" "$test_apk"
-if [[ $mode == direct-avc-stack-uri ]]; then
+if [[ $descriptor == true ]]; then
   unzip -Z1 "$apk" | grep -Fx 'lib/x86_64/libga_uri.so'
   unzip -p "$apk" lib/x86_64/libga_uri.so | sha256sum
 fi
@@ -492,7 +493,7 @@ echo "SYNTHETIC_CLOUD_SMOKE_PASS (not the owned A55 and not an optimized APK ver
 if [[ $direct_android != off ]]; then
   guest=/data/local/tmp/ga-direct-avc
   direct_probe=com.local.listentomusic.playback.CloudDirectAvcAndroidTest
-  if [[ $mode == direct-avc-stack-uri ]]; then
+  if [[ $descriptor == true ]]; then
     "$adb" -s "$serial" shell "test ! -e '$guest'"
     installed=$("$adb" -s "$serial" shell pm path com.local.listentomusic | tr -d '\r' | sed -n 's/^package://p')
     [[ -n $installed && $("$adb" -s "$serial" shell sha256sum "$installed" | awk '{print $1}') == $(sha256sum "$apk" | awk '{print $1}') ]]
@@ -504,7 +505,7 @@ if [[ $direct_android != off ]]; then
   fi
   if [[ $direct_android == stack-ui ]]; then
     stack_names=(reference shift-500ms shift-250ms unrelated shift-1000ms shift-1500ms)
-    if [[ $mode == direct-avc-stack-uri ]]; then
+    if [[ $descriptor == true ]]; then
       stack_names=()
     elif [[ $mode == direct-avc-stack-cut-bounds ]]; then
       stack_names=(cadence-0 cadence-1 cadence-2 cadence-5 cadence-3 cadence-4)
@@ -542,7 +543,7 @@ if [[ $direct_android != off ]]; then
       run_stack stack-cut-bounds -e gaStackCutBounds true
     elif [[ $mode == direct-avc-stack-soft-match ]]; then
       run_stack stack-soft-match -e gaStackSoftMatch true
-    elif [[ $mode == direct-avc-stack-uri ]]; then
+    elif [[ $descriptor == true ]]; then
       run_stack stack-selected-uri -e gaStackSoftMatch true -e gaStackUri true
       "$adb" -s "$serial" shell "test ! -e '$guest'"
       echo "STACK_URI_SHELL_SOURCE absentBeforeAndAfter=true"
