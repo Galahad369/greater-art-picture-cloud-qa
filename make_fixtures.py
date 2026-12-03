@@ -3515,6 +3515,53 @@ def run_optimized_play(adb_and_serial):
         stream.wait(timeout=5)
 
 
+def launcher_only(adb_and_serial):
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or adb_and_serial[1] != "emulator-5554":
+        raise ValueError("Launcher diagnosis is limited to the disposable GitHub guest")
+    adb = [adb_and_serial[0], "-s", adb_and_serial[1]]
+    pkg = "com.local.listentomusic"
+    def cmd(*args):
+        return subprocess.run([*adb, "shell", *args], timeout=22, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    def focus():
+        result = cmd("dumpsys", "window")
+        current = [t for t in result.stdout.splitlines() if "mCurrentFocus=" in t]
+        main = any(pkg + "/.MainActivity" in t or pkg + "/" + pkg + ".MainActivity" in t for t in current)
+        return result.returncode == 0 and bool(current), main
+    intent = ("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER")
+    resolved = cmd("cmd", "package", "resolve-activity", "--brief", *intent, "-p", pkg)
+    found = [s.strip() for s in resolved.stdout.splitlines() if s.strip()]
+    if resolved.returncode or not found or found[-1] not in {pkg + "/.LauncherActivity", pkg + "/" + pkg + ".LauncherActivity"}:
+        raise ValueError("Archived APK does not have the same public launcher contract")
+    print("LAUNCH_ENV boot=" + cmd("getprop", "sys.boot_completed").stdout.strip() +
+          " provisioned=" + cmd("settings", "get", "global", "device_provisioned").stdout.strip() +
+          " setupComplete=" + cmd("settings", "get", "secure", "user_setup_complete").stdout.strip() +
+          " component=" + found[-1], flush=True)
+    results = []
+    for arm, tail in (("package", ("-p", pkg)), ("icon", ("-n", found[-1], "-f", "0x10200000"))):
+        # Package arm starts from untouched fresh installation, just like P58C.
+        # Do not retry it. Reset only this owned guest app for the icon arm.
+        if arm == "icon":
+            cmd("am", "force-stop", pkg).check_returncode()
+        user = next((q for q in cmd("dumpsys", "package", pkg).stdout.splitlines()
+                     if re.search(r"User 0:.*\bstopped=(true|false)", q)), "")
+        stopped = re.search(r"\bstopped=(true|false)", user)
+        start = cmd("am", "start", "-W", *intent, *tail)
+        log = " | ".join(t.strip() for t in start.stdout.splitlines() if t.strip())[:1200]
+        print(f"LAUNCH_COMMAND arm={arm} stopped={stopped[1] if stopped else 'unknown'} exit={start.returncode} output={log}", flush=True)
+        until = time.monotonic() + 7
+        known, main = focus()
+        while not main and time.monotonic() < until:
+            time.sleep(.45)
+            known, main = focus()
+        pid = cmd("pidof", pkg)
+        ok = start.returncode == 0 and "Status: ok" in start.stdout.splitlines() and main and pid.returncode == 0
+        print(f"LAUNCH_FOCUS arm={arm} focusKnown={known} targetMain={main} targetProcess={pid.returncode == 0} qualified={ok}", flush=True)
+        results.append(ok)
+    print(f"LAUNCH_RESULT package={results[0]} icon={results[1]} scope=archived-launch-only", flush=True)
+    if not results[1]:
+        raise ValueError("No verified icon-to-MainActivity launch; do not run a timing benchmark")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="New fixture directory or existing benchmark log")
@@ -3534,6 +3581,7 @@ def main():
     parser.add_argument("--prepare-stack-flow", action="store_true", help="Stage the real Stack flow and generated fixtures")
     parser.add_argument("--prepare-optimized-play", action="store_true", help="Stage the isolated R8 no-driver Stack control")
     parser.add_argument("--run-optimized-play", nargs=2, metavar=("ADB", "SERIAL"), help="Measure two untouched live Stack windows")
+    parser.add_argument("--launcher-only", nargs=2, metavar=("ADB", "SERIAL"), help="Diagnose two normal launcher intents without a build or scan")
     parser.add_argument("--verify-stack-flow", choices=["baseline", "candidate"], help="Require actual native Stack receipt")
     parser.add_argument("--prepare-wider-flow", action="store_true", help="Stage a real Quick deadline and user Wider retry")
     parser.add_argument("--verify-wider-flow", action="store_true", help="Compare real Stack UI receipts with and without reuse")
@@ -3574,6 +3622,9 @@ def main():
     parser.add_argument("--compare-image-surface", choices=["matched", "conflicting"], help="Compare equal-frame ImageReader evidence")
     parser.add_argument("--surface-pairs", type=int, choices=[1, 2], default=1, help="Cold comparison pairs expected for this case")
     args = parser.parse_args()
+    if args.launcher_only:
+        launcher_only(args.launcher_only)
+        return
     if args.prepare_optimized_play:
         prepare_optimized_play(args.directory)
         return

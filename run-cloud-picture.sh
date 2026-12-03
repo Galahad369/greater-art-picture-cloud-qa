@@ -49,6 +49,7 @@ case "$mode" in
   direct-avc-stack-trace) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   direct-avc-stack-steady) fixture_options=(); worker_load=off; direct_android=stack-ui ;;
   optimized-stack-play) fixture_options=(); worker_load=off ;;
+  launcher-only) fixture_options=(); worker_load=off ;;
   wider-reuse) fixture_options=(); worker_load=off ;;
   wider-partial) fixture_options=(); worker_load=off ;;
   wider-user-flow) fixture_options=(); worker_load=off ;;
@@ -174,7 +175,7 @@ packages=()
 if ! ldconfig -p | grep 'libpulse\.so\.0' >/dev/null; then
   packages+=(libpulse0)
 fi
-if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+if [[ $mode != launcher-only ]] && { ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; }; then
   packages+=(ffmpeg)
 fi
 if [[ $direct_android != off ]] && ! command -v nasm >/dev/null; then
@@ -189,7 +190,9 @@ if ! "$emulator" -version; then
   ldd "$sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64" >&2 || true
   exit 2
 fi
-for tool in ffmpeg ffprobe python3 java; do
+required_tools=(python3 java)
+if [[ $mode != launcher-only ]]; then required_tools+=(ffmpeg ffprobe); fi
+for tool in "${required_tools[@]}"; do
   command -v "$tool" >/dev/null || { echo "Missing runner tool: $tool" >&2; exit 2; }
 done
 printf 'VCPUS=%s\n' "$(nproc)"
@@ -198,7 +201,18 @@ df -h "${RUNNER_TEMP:?}"
 scratch=$(mktemp -d "$RUNNER_TEMP/ga-picture.XXXXXXXX")
 export ANDROID_AVD_HOME="$scratch/avd"
 mkdir -p "$ANDROID_AVD_HOME"
-if [[ $mode == optimized-stack-play ]]; then
+if [[ $mode == launcher-only ]]; then
+  # This archived public APK is a launcher-contract control only. No Gradle,
+  # fixture generation, instrumentation, or signing material is needed.
+  apk="$source_root/greater-art/releases/GreaterArt-1.21.93.apk"
+  expected=cee3f50632cdf186a1b58304c195378c1917284f20ce04d354c3549ab180f6cc
+  [[ $(sha256sum "$apk" | awk '{print $1}') == "$expected" ]]
+  bt=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+  "$bt/apksigner" verify "$apk"
+  "$bt/aapt" dump badging "$apk" >"$scratch/archived-badging"
+  grep -E "^package: name='com.local.listentomusic' versionCode='316' versionName='1.21.93'" "$scratch/archived-badging"
+  echo "LAUNCH_ARCHIVE verified=true sha256=$expected gradle=false generatedMedia=false"
+elif [[ $mode == optimized-stack-play ]]; then
   # Disposable release-variant control, without instrumentation or owner keys.
   (( free_kib >= 10 * 1024 * 1024 ))
   mem_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
@@ -415,7 +429,7 @@ done
 [[ $("$adb" -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r') == 36 ]]
 [[ $("$adb" -s "$serial" shell getprop ro.product.cpu.abi | tr -d '\r') == x86_64 ]]
 "$adb" -s "$serial" install "$apk"
-if [[ $mode == optimized-stack-play ]]; then
+if [[ $mode == optimized-stack-play || $mode == launcher-only ]]; then
   pkg=com.local.listentomusic
   installed=$("$adb" -s "$serial" shell pm path "$pkg" | tr -d '\r' | sed -n 's/^package://p')
   [[ "$installed" == /data/app/*/base.apk && "$installed" != *$'\n'* ]]
@@ -429,6 +443,10 @@ if [[ $mode == optimized-stack-play ]]; then
   for flag in user-set user-fixed; do
     "$adb" -s "$serial" shell pm set-permission-flags "$pkg" android.permission.POST_NOTIFICATIONS "$flag"
   done
+  if [[ $mode == launcher-only ]]; then
+    python3 -u -B "$kit/make_fixtures.py" --launcher-only "$adb" "$serial" "$scratch"
+    exit 0
+  fi
   python3 -u -B "$kit/make_fixtures.py" --run-optimized-play "$adb" "$serial" "$scratch"
   exit 0
 fi
