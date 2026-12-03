@@ -3423,7 +3423,13 @@ def run_optimized_play(adb_and_serial):
     adb = [adb_and_serial[0], "-s", adb_and_serial[1]]
     pkg = "com.local.listentomusic"
     def call(*args):
-        return subprocess.check_output([*adb, *args], timeout=18, text=True)
+        result = subprocess.run([*adb, *args], timeout=18, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode:
+            # With am start -W, Android can put the rejection on stdout. A plain
+            # CalledProcessError hides it and makes a refused launch look like a crash.
+            reason = " | ".join(s.strip() for s in result.stdout.splitlines() if s.strip())[:800]
+            raise RuntimeError(f"ADB {args[:3]} exit={result.returncode}: {reason or 'no device message'}")
+        return result.stdout
     call("logcat", "-c")
     stream = subprocess.Popen([*adb, "logcat", "-v", "raw", "-s", "GA-OptStack:I"], stdout=subprocess.PIPE, text=True)
     inbox = queue.Queue()
@@ -3438,9 +3444,28 @@ def run_optimized_play(adb_and_serial):
         expected = {pkg + "/.LauncherActivity", pkg + "/" + pkg + ".LauncherActivity"}
         if not resolved or resolved[-1].strip() not in expected:
             raise ValueError("The installed package has no matching public launcher")
-        status = call("shell", "am", "start", "-W", *launch)
-        if "Status: ok" not in status.splitlines():
-            raise ValueError("Normal MAIN/LAUNCHER entry did not open")
+        try:
+            status = call("shell", "am", "start", "-W", *launch)
+            if "Status: ok" not in status.splitlines():
+                raise ValueError(f"Missing launch confirmation: {status.strip()[:600]}")
+        except (RuntimeError, subprocess.TimeoutExpired, ValueError):
+            # Observe only; do not start the activity again or count a failed launch as a pass.
+            for name, command in (("focus", ("shell", "dumpsys", "window", "windows")),
+                                  ("process", ("shell", "pidof", pkg)),
+                                  ("observer", ("logcat", "-d", "-v", "raw", "-s", "GA-OptStack:I"))):
+                try:
+                    reply = subprocess.run([*adb, *command], capture_output=True, text=True, timeout=6)
+                    if name == "focus":
+                        focus = [line for line in reply.stdout.splitlines() if "mCurrentFocus=" in line or "mFocusedApp=" in line]
+                        evidence = (f"known={bool(focus)} targetFocused={any(pkg in q for q in focus)}")
+                    elif name == "process":
+                        evidence = f"targetPresent={reply.returncode == 0 and bool(reply.stdout.strip())}"
+                    else:
+                        evidence = f"ready={'OPT_READY ' in reply.stdout} error={'OPT_ERROR ' in reply.stdout}"
+                    print(f"OPT_LAUNCH_DIAG {name} {evidence}", flush=True)
+                except (OSError, subprocess.TimeoutExpired):
+                    print(f"OPT_LAUNCH_DIAG {name} unavailable", flush=True)
+            raise
         print("OPT_LAUNCH entry=MAIN/LAUNCHER verified=true", flush=True)
         lines = []
         deadline = time.monotonic() + 150
