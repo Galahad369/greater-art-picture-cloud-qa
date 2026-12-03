@@ -3,6 +3,7 @@ import argparse
 from bisect import bisect_right
 import csv
 from fractions import Fraction
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from statistics import median
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 
 
 FPS = 24
@@ -2304,7 +2306,6 @@ def prepare_direct_avc(scratch, android=False, stack=False):
                 out.write(descriptor_avc_source())
         decoder.write_text(decoder_source, encoding="utf-8")
         service.write_text(service_source, encoding="utf-8")
-        mode = os.environ.get("GA_PROBE_MODE")
         if mode in ("direct-avc-stack-controls", "direct-avc-stack-scroll"):
             screen = project / "app/src/main/java/com/local/listentomusic/ui/StackScreen.kt"
             screen.write_text(stack_control_tags(screen.read_text(encoding="utf-8")), encoding="utf-8")
@@ -2690,6 +2691,29 @@ def verify_direct_avc_android(log, baseline=False, low_cpu=False):
                    all(steady_surface_playback(base, phase) for phase in ("idle", "scan")))
         print(f"DIRECT_AVC_ANDROID_BASELINE analysisMs={base['analysisMs']} timeout={base['timeout']} "
               f"progress={base['progress']} rawOutputs={base['rawOutputs']} matchedPair={str(pair_ok).lower()}")
+
+
+EDGE_APK_HASHES = (
+    "d3a0843590d523c76bb53392feab550e433f92c4a163bd78d4cacac0e8017b9f",
+    "a1513b90fa45922d662c12d86ed2256166bed2267517be837f9554a13f0d87da",
+    "65772f31bd21268ef000499e5b1c6774b79be804f6593bd843d90f275d02eec2",
+    "efa2c2281ef8ecae6ba36dde101c281a1184fdfe5288e73bb6b855e8af5abe87",
+    "8b07e1ec411e574c9e0509fdf5563f007b6a207705e529b8f3e0c4d2983a516c",
+    "393933198c080cd41be87f71e9f9c71c119d83fb0211a78ecd3514399585fed2",
+)
+
+
+def verify_edge_apk(apk, expected=EDGE_APK_HASHES):
+    prefix = "assets/ga-cloud-picture/direct-stack/"
+    names = [f"{prefix}editmix-3-{i}.mp4" for i in range(len(expected))]
+    with zipfile.ZipFile(apk) as z:
+        if sorted(n for n in z.namelist() if n.startswith(prefix) and not n.endswith("/")) != names:
+            raise ValueError("Wrong set of packaged Stack fixture paths")
+        for name, digest in zip(names, expected):
+            with z.open(name) as contents:
+                if hashlib.file_digest(contents, "sha256").hexdigest() != digest:
+                    raise ValueError("Packaged Stack fixture bytes changed: " + name)
+    print("STACK_BOUNDARY_APK_FIXTURES exact=6 source=P64 verifiedBeforeBoot=true", flush=True)
 
 
 def verify_direct_stack(log):
@@ -3942,6 +3966,7 @@ def main():
     parser.add_argument("--verify-direct-avc-android", choices=["candidate", "pair"], help="Check Android Quick and native playback receipts")
     parser.add_argument("--prepare-direct-avc-stack", action="store_true", help="Stage the P38 reader for the actual hosted Stack screen")
     parser.add_argument("--verify-direct-avc-stack", action="store_true", help="Require exact Quick, Review, Apply and production playback evidence")
+    parser.add_argument("--verify-edge-apk", action="store_true", help="Check all six P64 fixture hashes inside the built test APK before boot")
     parser.add_argument("--compare-stack-jank", action="store_true", help="Compare Close versus Apply under the same real Stack workload")
     parser.add_argument("--compare-stack-scan", action="store_true", help="Compare live picture acquisition with paced exact-frame replay")
     parser.add_argument("--verify-stack-controls", action="store_true", help="Verify actual scroll, Cancel, seek and fresh-scanning behavior")
@@ -4008,6 +4033,9 @@ def main():
         return
     if args.prepare_direct_avc_stack:
         prepare_direct_avc(args.directory, android=True, stack=True)
+        return
+    if args.verify_edge_apk:
+        verify_edge_apk(args.directory)
         return
     if args.verify_direct_avc_stack:
         verify_direct_stack(args.directory)

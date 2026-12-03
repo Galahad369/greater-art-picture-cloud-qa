@@ -404,6 +404,9 @@ sha256sum "$test_assets/"*.mp4
   bash ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
 )
 sha256sum "$apk" "$test_apk"
+if [[ ${GA_PROBE_MODE:-} == direct-avc-stack-edge-observer ]]; then
+  python3 -B "$kit/make_fixtures.py" --verify-edge-apk "$test_apk"
+fi
 if [[ $descriptor == true ]]; then
   unzip -Z1 "$apk" | grep -Fx 'lib/x86_64/libga_uri.so'
   unzip -p "$apk" lib/x86_64/libga_uri.so | sha256sum
