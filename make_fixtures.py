@@ -3166,15 +3166,21 @@ def clue_benchmark(scratch):
         recovered=sum(r["heldoutN"] for r in first_clue if r["group"] in ("0","clean"))
         if (sum(r["heldoutN"] for r in first_clue),recovered,sum(r["wrongN"] for r in first_clue))!=(1548,864,0):
             raise ValueError("Incomplete independent frame coverage")
-        aliases=scratch/"p73-blind"
-        aliases.mkdir()
         for g,answers in truth.items():
             names=([f"hd/{s}.mp4" for s in clean] if g=="clean" else
                    ["hd/reference.mp4","hd/edited-offsets.mp4"] if g=="edit" else
                    ["small/reference.mp4","small/shift-27s.mp4"] if g=="wide" else
                    [f"hd/editmix-{g}-{i}.mp4" for i in range(len(answers)+1)])
             order=[0,3,5,1,4,2] if len(names)==6 else list(range(len(names)))
-            for dest,i in enumerate(order): os.link(scratch/names[i],aliases/f"{g}-{dest}.mp4")
+            for dest,i in enumerate(order):
+                original=scratch/names[i]
+                # The frozen native reader validates dimensions using the hd/ or small/ prefix.
+                # Hide the file identity, not the input format. Hard links keep identical bytes.
+                aliases=original.parent/"p73-blind"
+                aliases.mkdir(exist_ok=True)
+                alias=aliases/f"{g}-{dest}.mp4"
+                os.link(original,alias)
+                if not os.path.samefile(original,alias): raise ValueError("Blind input bytes not preserved")
         blinded,blind_faults=arm("cutfade","first",blind=True)
         if blind_faults or {r["group"]:r["canonical"] for r in blinded}!={r["group"]:r["canonical"] for r in first_clue}:
             raise ValueError("Blind alias and slot-order control failed: "+repr(blind_faults))

@@ -4668,7 +4668,9 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
                 "wide" -> listOf("small/reference.mp4","small/shift-27s.mp4")
                 else -> (0 until if(g=="0" || g=="3") 6 else 2).map { "hd/editmix-$g-$it.mp4" }
             }
-            val paths=if (System.getenv("GA_CLUE_BLIND_REPLAY")=="on") originalPaths.indices.map { "p73-blind/$g-$it.mp4" } else originalPaths
+            val paths=if (System.getenv("GA_CLUE_BLIND_REPLAY")=="on") originalPaths.mapIndexed { i, path ->
+                "${path.substringBefore('/')}/p73-blind/$g-$i.mp4"
+            } else originalPaths
             val duration=if(g=="wide") 36_000_000L else 72_000_000L
             val outputFrames=java.util.concurrent.atomic.AtomicInteger()
             val pairedLoad=g=="3" || (System.getenv("GA_CLUE_CUT_FADE")=="on" && g in listOf("0","clean"))
