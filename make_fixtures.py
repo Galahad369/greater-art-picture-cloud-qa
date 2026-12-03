@@ -3003,7 +3003,7 @@ def clue_benchmark(scratch):
     marker="    private fun checkDeadline(deadline: Long)"
     if body.count(marker)!=1 or "private fun softFit(" not in body:
         raise ValueError("Unexpected pinned native/scorer test")
-    body=body.replace(marker,direct_avc_payload(kit,"CLUE")+"\n"+direct_avc_payload(kit,"CLUE_HOST")+"\n"+marker,1)
+    body=body.replace(marker,"\n".join(direct_avc_payload(kit,t) for t in ("CLUE","CLUE_EXTEND","CLUE_HOST"))+"\n"+marker,1)
     kt.write_text(body,encoding="utf-8")
     print("CLUE_SOURCE compiledFixtureInputSha256="+hashlib.sha256(body.encode()).hexdigest(),flush=True)
     # This oracle runs outside the matcher and the timed scan. It sees the generator truth; the matcher does not.
@@ -3046,7 +3046,26 @@ def clue_benchmark(scratch):
                 if not 26<=rate<=34: faults.append("host playback load did not stay at the source rate")
                 if which=="baseline" and (values!=[132,24225,-17676,None,None] or int(row["decoded"])!=5154 or int(row["scored"])!=5040):
                     raise ValueError("Existing six-file scorer or decoded baseline diverged")
-                if which=="clue" and int(row["lead"]) not in (0,1,2): faults.append("no chosen reference clue")
+                if which!="baseline" and int(row["lead"]) not in (0,1,2): faults.append("no chosen reference clue")
+            if which=="adaptive":
+                if int(row["lead"])>=0 and any(int(b)-int(a)!=6_000_000 for a,b in
+                        (w.split(":") for w in row["windows"].split(","))):
+                    raise ValueError("Search used a different length than six seconds")
+                for receipt in ([] if row["trials"]=="-" else row["trials"].split(";")):
+                    slot,trace=receipt.split("=",1)
+                    steps=[step.split(":") for step in trace.split("/")]
+                    sizes=[list(map(int,s[0].split("."))) for s in steps]
+                    if sizes[0]!=[6,6,6]: raise ValueError("Verification did not start at six seconds")
+                    for prev,oldsize,newsize in zip(steps,sizes,sizes[1:]):
+                        diff=[b-a for a,b in zip(oldsize,newsize,strict=True)]
+                        if sorted(diff)!=[0,0,2] or max(newsize)>10: raise ValueError("Nonlocal extension")
+                        region=diff.index(2)
+                        counts=list(map(int,prev[1].split(".")))
+                        if not ((prev[2] in ("hard-unsupported","soft-unsupported") and counts[region]<6) or
+                                (prev[2]=="hard-bounded" and prev[6]=="multi")):
+                            raise ValueError("Extended a region without weak evidence")
+                    if steps[-1][6]=="multi" and values[int(slot)-1] is not None:
+                        faults.append(f"{g}/{slot}: accepted an unresolved frame choice")
             for i,(v,wanted) in enumerate(zip(values,truth[g],strict=True),1):
                 if v is None or wanted is None:
                     if v!=wanted: faults.append(f"{g}/{i}: expected {wanted}, got {v}")
@@ -3061,27 +3080,44 @@ def clue_benchmark(scratch):
                     raise ValueError("Independent +1/-1 source-frame controls were not caught")
                 print(f"CLUE_TRUTH arm={which} group={g} slot={i} wantedUs={wanted} gotUs={v} "
                       f"heldout={n} wrong={bad} worstFrames={d} plusMinusOneRejected=true",flush=True)
-                if bad and which=="clue": faults.append(f"{g}/{i}: {bad}/{n} held-out instants select a wrong frame")
+                if bad and which!="baseline": faults.append(f"{g}/{i}: {bad}/{n} held-out instants select a wrong frame")
             result.append(row)
-        groups=["3","0","1","2","clean","edit","wide"] if kind=="first" else ["3","3"] if kind=="warm" else ["3"]
+        groups={"first":["3","0","1","2","clean","edit","wide"],"warm":["3","3"],"six":["3"],
+                "mainControls":["3","1","2","clean","edit","wide"],"mixed":["0"]}[kind]
         if [r["group"] for r in result]!=groups or len({r["pid"] for r in result})!=1:
             raise ValueError("Missing a fixture group or not in one test process")
         pid=result[0]["pid"]
         if pid in seen_pid: raise ValueError("Cold processes were reused")
         seen_pid.add(pid)
         return result,faults
-    first_base,bad_b=arm("baseline","first")
-    first_clue,bad_c=arm("clue","first")
+    extension=os.environ.get("GA_CLUE_EXTENSION")=="on"
+    candidate="adaptive" if extension else "clue"
+    def first(which):
+        if not extension: return arm(which,"first")
+        main,main_errors=arm(which,"mainControls")
+        mixed,mixed_errors=arm(which,"mixed")
+        print(f"EXTENSION_COLD arm={which} mainMs={int(main[0]['wallNs'])/1e6:.2f} "
+              f"mixedMs={int(mixed[0]['wallNs'])/1e6:.2f} mixedUs={mixed[0]['offsetUs']} "
+              f"pids={main[0]['pid']},{mixed[0]['pid']}",flush=True)
+        return main+mixed,main_errors+mixed_errors
+    first_base,bad_b=first("baseline")
+    if extension:
+        prior,prior_faults=first("clue")
+        if sorted(prior_faults)!=["0/1: expected 20000, got None","0/2: expected -20000, got None"]:
+            raise ValueError("Did not reproduce both archived P71 misses with the frozen judge: "+repr(prior_faults))
+        if first_base[-1]["offsetUs"]!="12500,-20833,null,null,null":
+            raise ValueError("Original mixed-control answers changed")
+    first_clue,bad_c=first(candidate)
     old,new=[int(first_base[0]["wallNs"])],[int(first_clue[0]["wallNs"])]
     print(f"CLUE_FIRST baselineMs={old[0]/1e6:.2f} candidateMs={new[0]/1e6:.2f} "
           f"candidateFaults={len(bad_c)} controlFaults={len(bad_b)}",flush=True)
     if bad_b or bad_c: raise ValueError("First-pair stop; no sweep: "+"; ".join(bad_b+bad_c))
     for pair in range(1,5):
-        for name,store in ((("clue",new),("baseline",old)) if pair%2 else (("baseline",old),("clue",new))):
+        for name,store in (((candidate,new),("baseline",old)) if pair%2 else (("baseline",old),(candidate,new))):
             rows,faults=arm(name,"six")
             if faults: raise ValueError("Failed cold pair: "+"; ".join(faults))
             store.append(int(rows[0]["wallNs"]))
-    for name in ("baseline","clue"):
+    for name in ("baseline",candidate):
         rows,faults=arm(name,"warm")
         if faults: raise ValueError("Warm correctness failure: "+"; ".join(faults))
         print(f"CLUE_WARM arm={name} repeatedJvmCacheMs={int(rows[1]['wallNs'])/1e6:.2f}",flush=True)

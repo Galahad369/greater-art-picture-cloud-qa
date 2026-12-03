@@ -4241,7 +4241,7 @@ GA_DIRECT_AVC_BOUNDARY_END */
     private fun clueSignature(frames: List<StackPictureFrame>, w: StackPictureWindow): List<StackPictureFrame> =
         (w.startUs+65_000L until w.endUs-65_000L step 125_000L).mapNotNull { clueNearest(frames,it) }
     private fun choosePictureClue(frames: List<StackPictureFrame>, original: List<StackPictureWindow>,
-                                  checkTime: () -> Unit): PictureClue? {
+                                  checkTime: () -> Unit, sixSeconds: Boolean = false): PictureClue? {
         if (original.size != 3) return null
         val choices = original.map { w ->
             val block = frames.filter { it.timeUs in w.startUs until w.endUs }
@@ -4257,14 +4257,16 @@ GA_DIRECT_AVC_BOUNDARY_END */
             }
             var best = w
             var merit = Double.NEGATIVE_INFINITY
-            for (length in listOf(3_000_000L,4_000_000L,5_000_000L,6_000_000L,7_000_000L,8_000_000L)) {
+            var enoughChanges = false
+            val lengths = if (sixSeconds) listOf(6_000_000L) else listOf(3_000_000L,4_000_000L,5_000_000L,6_000_000L,7_000_000L,8_000_000L)
+            for (length in lengths) {
                 if (length>w.endUs-w.startUs) continue
                 var found = false
                 for (begin in w.startUs..w.endUs-length step 250_000L) {
                     checkTime()
                     val span = StackPictureWindow(begin,begin+length)
                     val events = changes.count { it in begin+200_000L until span.endUs-200_000L }
-                    if (events<8 && length<w.endUs-w.startUs) continue
+                    if (!sixSeconds && events<8 && length<w.endUs-w.startUs) continue
                     val sig = clueSignature(block,span)
                     if (sig.size<16) continue
                     // A sequence also visible a little earlier/later is a poor identifying clue.
@@ -4273,14 +4275,18 @@ GA_DIRECT_AVC_BOUNDARY_END */
                         if (sims.size*2 >= sig.size) sims.average() else -1.0
                     }
                     val v = 1.0-rival + minOf(events,12)*.002
-                    if (v>merit) { merit=v; best=span }
+                    if ((!sixSeconds || (events>=8)==enoughChanges) && v>merit ||
+                        (sixSeconds && events>=8 && !enoughChanges)) {
+                        merit=v; best=span; enoughChanges=events>=8
+                    }
                     found = true
                 }
                 if (found) break
             }
-            best to merit
+            if (sixSeconds && (best.endUs-best.startUs!=6_000_000L || !merit.isFinite())) return null
+            Triple(best,merit,enoughChanges)
         }
-        val lead = choices.indices.maxBy { choices[it].second }
+        val lead = choices.indices.filter { !sixSeconds || choices[it].third }.maxByOrNull { choices[it].second } ?: return null
         if (!choices[lead].second.isFinite()) return null
         return PictureClue(choices.map { it.first },lead)
     }
@@ -4299,14 +4305,125 @@ GA_DIRECT_AVC_BOUNDARY_END */
     }
 GA_DIRECT_AVC_CLUE_END */
 
+/* GA_DIRECT_AVC_CLUE_EXTEND_BEGIN
+    private class CluePictureCache(
+        private val fetch: (List<StackPictureWindow>) -> List<StackPictureFrame>,
+        initial: List<StackPictureWindow> = emptyList(), initialFrames: List<StackPictureFrame> = emptyList()
+    ) {
+        private val covered = initial.toMutableList()
+        private var pictures = initialFrames
+        fun get(plan: List<StackPictureWindow>): List<StackPictureFrame> {
+            val missing = mutableListOf<StackPictureWindow>()
+            for (w in plan.sortedBy { it.startUs }) {
+                var start = w.startUs
+                for (p in covered.sortedBy { it.startUs }) {
+                    if (p.endUs <= start || p.startUs >= w.endUs) continue
+                    if (p.startUs > start) missing.add(StackPictureWindow(start, p.startUs))
+                    start = maxOf(start, p.endUs)
+                }
+                if (start < w.endUs) missing.add(StackPictureWindow(start,w.endUs))
+                covered.add(w)
+            }
+            if (missing.isNotEmpty()) pictures = (pictures + fetch(missing)).sortedBy { it.timeUs }
+            return pictures.filter { f -> plan.any { f.timeUs in it.startUs until it.endUs } }
+        }
+    }
+
+    // Bounds from a hard cut are open. Compare displayed pictures on measured timestamps,
+    // not rounded frame numbers; never use the independent test windows here.
+    private fun clueFrameCertain(ref:List<StackPictureFrame>, other:List<StackPictureFrame>,
+                                 plan:List<StackPictureWindow>, fit:CutEstimate): Boolean {
+        val low=fit.low ?: return false
+        val high=fit.high ?: return false
+        if (high-low < 2L) return false
+        fun displayed(t:Long):Int {
+            val hit=other.binarySearchBy(t) { it.timeUs }
+            val at=if (hit>=0) hit else -hit-2
+            if (at<0 || at>=other.lastIndex || other[at+1].timeUs-other[at].timeUs>125_000L) return -1
+            return at
+        }
+        return plan.all { w ->
+            var compared=0
+            for (f in ref) {
+                if (f.timeUs !in w.startUs until w.endUs) continue
+                val start=displayed(f.timeUs+low+1L)
+                val end=displayed(f.timeUs+high-1L)
+                if (start<0 || end<0) continue
+                if (start!=end) return false
+                compared++
+            }
+            compared>=6
+        }
+    }
+
+    private data class AdaptiveClueResult(val shift:Long?, val reason:String, val steps:String)
+
+    private fun extendWeakClue(refCache:CluePictureCache, companion:CluePictureCache,
+                               choice:PictureClue, guess:Long, duration:Long, deadline:Long):AdaptiveClueResult {
+        val plan=choice.windows.toMutableList()
+        val steps=mutableListOf<String>()
+        val clock={ checkDeadline(deadline) }
+        check(plan.all { it.endUs-it.startUs==6_000_000L })
+        while (true) {
+            clock()
+            val ref=refCache.get(plan)
+            val targets=plan.mapIndexed { i,w ->
+                val a=if (i==choice.lead) minOf(w.startUs+guess-150_000L,choice.windows[i].startUs-quick.maxShiftUs) else w.startUs+guess-150_000L
+                val b=if (i==choice.lead) maxOf(w.endUs+guess+150_000L,choice.windows[i].endUs+quick.maxShiftUs) else w.endUs+guess+150_000L
+                StackPictureWindow(maxOf(0L,a),minOf(duration,b))
+            }
+            val other=companion.get(targets)
+            val coarse=prepareStackPictureReference(ref,clock)?.let { estimateStackPictureOffset(it,other,quick,clock) }?.offsetUs?.roundToLong()
+            val hard=cutBounds(ref,other,plan,coarse,deadline)
+            val fit=softFit(ref,other,plan,coarse,hard,deadline)
+            val uncertain=hard.status=="bounded" && !clueFrameCertain(ref,other,plan,hard)
+            val short=when {
+                hard.status=="unsupported" && hard.counts.any { it>0 } -> hard.counts
+                fit.reason=="soft-unsupported" && fit.counts.any { it>0 } -> fit.counts
+                else -> null
+            }
+            val lengths=plan.map { (it.endUs-it.startUs)/1_000_000L }
+            val counts=if (short!=null) short else if (hard.status=="unsupported") fit.counts else hard.counts
+            steps.add(lengths.joinToString(".")+":"+counts.joinToString(".")+":"+fit.reason+":"+
+                    (fit.us?.toString() ?: "_")+":"+(hard.low?.toString() ?: "_")+":"+(hard.high?.toString() ?: "_")+
+                    ":"+(if (uncertain) "multi" else if (hard.status=="bounded") "one" else "_"))
+            val eligible=plan.indices.filter { lengths[it]<10L }
+            val weak=when {
+                short!=null -> eligible.filter { short[it]<6 }.minWithOrNull(compareBy<Int> { short[it] }.thenBy { lengths[it] })
+                uncertain -> {
+                    // A region whose own interval already fixes the displayed frame is not weak.
+                    eligible.mapNotNull { i ->
+                        val w=plan[i]
+                        val single=ref.filter { it.timeUs in w.startUs until w.endUs }
+                        val bound=cutBounds(single,other,listOf(w),coarse,deadline)
+                        if (clueFrameCertain(single,other,listOf(w),bound)) null else
+                            i to if (bound.low!=null && bound.high!=null) bound.high-bound.low else Long.MAX_VALUE
+                    }.sortedWith(compareByDescending<Pair<Int,Long>> { it.second }.thenBy { lengths[it.first] }.thenBy { it.first }).firstOrNull()?.first
+                }
+                else -> null
+            }
+            if (weak==null) {
+                return AdaptiveClueResult(if (uncertain) null else fit.us,
+                    if (uncertain) "hard-frame-ambiguous" else fit.reason,steps.joinToString("/"))
+            }
+            val length=(lengths[weak]+2L)*1_000_000L
+            val mid=(choice.windows[weak].startUs+choice.windows[weak].endUs)/2
+            val start=(mid-length/2).coerceIn(0L,duration-length)
+            plan[weak]=StackPictureWindow(start,start+length)
+        }
+    }
+GA_DIRECT_AVC_CLUE_EXTEND_END */
+
 /* GA_DIRECT_AVC_CLUE_HOST_BEGIN
     @Test fun shortPictureClueProbe() {
         val arm=requireNotNull(System.getenv("GA_CLUE_ARM"))
-        check(arm=="baseline" || arm=="clue")
+        check(arm in listOf("baseline","clue","adaptive"))
         val group=requireNotNull(System.getenv("GA_CLUE_SET"))
         val groups=when(group) {
             "six" -> listOf("3")
             "first" -> listOf("3","0","1","2","clean","edit","wide")
+            "mixed" -> listOf("0")
+            "mainControls" -> listOf("3","1","2","clean","edit","wide")
             "warm" -> listOf("3","3")
             else -> error("Unknown generated fixture group")
         }
@@ -4342,12 +4459,14 @@ GA_DIRECT_AVC_CLUE_END */
             }
             val original=stackPictureWindows(duration,quick)
             val ref=acquire(paths.first(),original)
-            val choice=if (arm=="clue") choosePictureClue(ref,original,clock) else null
+            val choice=if (arm!="baseline") choosePictureClue(ref,original,clock,sixSeconds=arm=="adaptive") else null
             val windows=choice?.windows ?: original
             val refUsed=ref.filter { f->windows.any { f.timeUs in it.startUs until it.endUs } }
             val anchors=prepareStackPictureReference(refUsed,clock)
             val offsets=ArrayList<Long?>()
             val reasons=ArrayList<String>()
+            val trials=ArrayList<String>()
+            val refCache=CluePictureCache({ w->acquire(paths.first(),w) },original,ref)
             for (path in paths.drop(1)) {
                 val other:List<StackPictureFrame>
                 if (arm=="baseline") {
@@ -4358,6 +4477,13 @@ GA_DIRECT_AVC_CLUE_END */
                     val near=acquire(path,stackPictureCompanionWindows(listOf(anchor),duration,quick))
                     val guess=findPictureClue(refUsed,anchor,near,quick.maxShiftUs,clock)
                     if (guess==null) { offsets.add(null); reasons.add("weak-or-repeated-clue"); continue }
+                    if (arm=="adaptive") {
+                        val nearPlan=stackPictureCompanionWindows(listOf(anchor),duration,quick)
+                        val cache=CluePictureCache({ w->acquire(path,w) },nearPlan,near)
+                        val result=extendWeakClue(refCache,cache,choice,guess,duration,deadline)
+                        trials.add("${offsets.size+1}=${result.steps}")
+                        offsets.add(result.shift); reasons.add(result.reason); continue
+                    }
                     val confirm=windows.filterIndexed { i,_->i!=choice.lead }.map { w->
                         StackPictureWindow(maxOf(0L,w.startUs+guess-150_000L),minOf(duration,w.endUs+guess+150_000L))
                     }
@@ -4377,7 +4503,7 @@ GA_DIRECT_AVC_CLUE_END */
                 "windows=${windows.joinToString(",") { "${it.startUs}:${it.endUs}" }} reads=${all.size} " +
                 "packets=${all.sumOf { it.packets }} decoded=${all.sumOf { it.output }} scored=${all.sumOf { it.frames.size }} " +
                 "seekNs=${all.sumOf { it.seekNs }} decodeNs=${all.sumOf { it.decodeNs }} gridNs=${all.sumOf { it.lumaNs }} " +
-                "outsideReadNs=${elapsed-all.sumOf { it.nativeNs+it.sampleNs }}")
+                "outsideReadNs=${elapsed-all.sumOf { it.nativeNs+it.sampleNs }} trials=${trials.joinToString(";").ifEmpty { "-" }}")
             } finally {
                 if (load!=null) { load.destroy(); if (!load.waitFor(2,TimeUnit.SECONDS)) load.destroyForcibly().waitFor() }
             }

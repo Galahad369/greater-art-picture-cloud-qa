@@ -21,7 +21,9 @@ component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
 clue_check=false
-if [[ $mode == direct-avc-distinctive-clip ]]; then
+export GA_CLUE_EXTENSION=off
+if [[ $mode == direct-avc-weak-sections ]]; then export GA_CLUE_EXTENSION=on; fi
+if [[ $mode == direct-avc-distinctive-clip || $mode == direct-avc-weak-sections ]]; then
   clue_check=true
   mode=direct-avc-soft-match
   export GA_PROBE_MODE="$mode"

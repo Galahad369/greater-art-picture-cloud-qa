@@ -36,6 +36,7 @@ on:
           - direct-avc-stack-cold-cost
           - direct-avc-stack-frame-events
           - direct-avc-distinctive-clip
+          - direct-avc-weak-sections
           - direct-avc-stack-jank
           - direct-avc-stack-scan
           - direct-avc-stack-controls
