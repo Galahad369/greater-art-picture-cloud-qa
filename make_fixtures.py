@@ -2099,6 +2099,10 @@ def stage_uri_review_control(kit, test):
     test = test[:a] + direct_avc_payload(kit, "URI_USER_REVIEW") + test[b:]
     once("                    action.performClick()",
          "                    action.assertIsDisplayed().performTouchInput { click() }")
+    once("import androidx.compose.ui.test.isDisplayed",
+         "import androidx.compose.ui.test.onAllNodesWithTag\nimport androidx.compose.ui.test.isDisplayed")
+    once('                    if (shouldApply) compose.onNodeWithText("Timing applied: $matchedCount/5", substring = true).assertIsDisplayed()',
+         direct_avc_payload(kit, "URI_CONFIRMATION").rstrip("\n"))
     return test
 
 

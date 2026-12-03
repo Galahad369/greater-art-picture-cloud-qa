@@ -4035,3 +4035,42 @@ GA_DIRECT_AVC_URI_PREPARED_END */
                         Log.i(tag, "STACK_URI_VISIBLE slot=${companions.indexOf(file) + 1} verified=true")
                     }
 GA_DIRECT_AVC_URI_USER_REVIEW_END */
+
+/* GA_DIRECT_AVC_URI_CONFIRMATION_BEGIN
+                    if (shouldApply) {
+                        // Keep the original assertion first. Observe a failure while the real window still exists.
+                        val statusText = "Timing applied: $matchedCount/5"
+                        val failure = try {
+                            compose.onNodeWithText(statusText, substring = true).assertIsDisplayed()
+                            null
+                        } catch (e: AssertionError) { e }
+                        Log.i(tag, "STACK_CONFIRM_APPLY firstVisible=${failure == null} motionMs=$resumeMs " +
+                            "storedUs=${offsets().us()} allPlaying=${playingAll()} " +
+                            "nativeAfterTap=${stats.lastVideoMs.get() > applyAt} hashes=${hashes.joinToString(",")}")
+                        val started = SystemClock.elapsedRealtime()
+                        for (delayMs in if (failure == null) listOf(0L) else listOf(0L, 250L, 1000L, 2500L)) {
+                            val wait = started + delayMs - SystemClock.elapsedRealtime()
+                            if (wait > 0) Thread.sleep(wait)
+                            val fullLabel = "Align by picture · $statusText"
+                            val exact = compose.onAllNodesWithText(fullLabel)
+                                .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                            val generic = compose.onAllNodesWithText(statusText, substring = true)
+                                .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                            val sheet = compose.onAllNodesWithTag("STACK_ALIGNMENT_REVIEW_LIST")
+                                .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                            val button = compose.onAllNodesWithText("Align by picture")
+                                .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                            val state = StackAlignmentController.state.value
+                            val display = exact.size == 1 && compose.onNodeWithText(fullLabel).isDisplayed()
+                            val bounds = exact.singleOrNull()?.boundsInRoot
+                            val focused = onMain { window.decorView.hasWindowFocus() }
+                            Log.i(tag, "STACK_CONFIRM_OBSERVE ageMs=${SystemClock.elapsedRealtime()-started} " +
+                                "exact=${exact.size} generic=${generic.size} visible=$display sheet=${sheet.size} " +
+                                "alignButton=${button.size} appFocus=$focused applied=${state.applied} " +
+                                "matched=${state.matched} total=${state.total} belongs=${state.belongsTo(StackPlayback.state.value)} " +
+                                "bounds=${bounds?.let { "${it.left},${it.top},${it.right},${it.bottom}" } ?: "none"}")
+                            if (display) break
+                        }
+                        if (failure != null) throw failure
+                    }
+GA_DIRECT_AVC_URI_CONFIRMATION_END */
