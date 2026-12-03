@@ -217,9 +217,26 @@ if [[ $mode == optimized-stack-play ]]; then
   "$bt/aapt" dump badging "$apk" >"$scratch/optimized-badging"
   grep -E "^package: name='com.local.listentomusic' versionCode='392' versionName='1.22.71'" "$scratch/optimized-badging"
   if grep -q '^application-debuggable' "$scratch/optimized-badging"; then exit 6; fi
-  "$bt/apksigner" verify --print-certs "$apk" >"$scratch/optimized-signing"
-  cert=$(keytool -exportcert -alias synthetic -keystore "$scratch/cloud-test.p12" -storepass synthetic-only | sha256sum | awk '{print $1}')
-  grep -Fqx "Signer #1 certificate SHA-256 digest: $cert" "$scratch/optimized-signing"
+  if ! "$bt/apksigner" verify --verbose --print-certs "$apk" >"$scratch/optimized-signing"; then
+    head -n 18 "$scratch/optimized-signing" >&2
+    echo 'OPT_SIGNER_FAIL Android signature verification failed' >&2
+    exit 7
+  fi
+  keytool -exportcert -alias synthetic -keystore "$scratch/cloud-test.p12" -storepass synthetic-only -file "$scratch/test-cert.der"
+  test -s "$scratch/test-cert.der"
+  cert=$(sha256sum "$scratch/test-cert.der" | awk '{print $1}')
+  # Build Tools can label a signer by scheme/API range. Compare the complete
+  # set of certificate fingerprints instead of depending on its display label.
+  python3 -B -c '
+from pathlib import Path
+import re, sys
+report = Path(sys.argv[1]).read_text()
+lines = [line.split("certificate SHA-256 digest:", 1)[1].strip().lower()
+         for line in report.splitlines() if "certificate SHA-256 digest:" in line]
+expected = sys.argv[2].lower()
+if not re.fullmatch(r"[a-f0-9]{64}", expected) or set(lines) != {expected}:
+    sys.exit(f"OPT_SIGNER_FAIL reported={len(lines)} distinct={len(set(lines))} exact=false")
+print(f"OPT_SIGNER reported={len(lines)} distinct=1 exact=true")' "$scratch/optimized-signing" "$cert"
   printf 'OPT_BINARY r8=true debuggable=false ephemeralTestSigner=true sha256=%s\n' "$(sha256sum "$apk" | cut -d' ' -f1)"
 else
 test_assets="$android_project/app/src/androidTest/assets/ga-cloud-picture"
