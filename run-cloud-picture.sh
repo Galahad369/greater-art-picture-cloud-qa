@@ -23,6 +23,8 @@ mode="${GA_PROBE_MODE:-smoke}"
 clue_check=false
 export GA_CLUE_EXTENSION=off
 export GA_CLUE_CUT_FADE=off
+export GA_CLUE_REUSE=off
+if [[ $mode == direct-avc-reader-reuse ]]; then export GA_CLUE_REUSE=on; mode=direct-avc-cut-fade; fi
 if [[ $mode == direct-avc-cut-fade ]]; then export GA_CLUE_CUT_FADE=on; mode=direct-avc-weak-sections; fi
 if [[ $mode == direct-avc-weak-sections ]]; then export GA_CLUE_EXTENSION=on; fi
 if [[ $mode == direct-avc-distinctive-clip || $mode == direct-avc-weak-sections ]]; then
@@ -200,6 +202,10 @@ if [[ $mode == direct-avc-host || $mode == direct-avc-cadence || $mode == direct
     av_cflags+=(-DGA_DIRECT_AVC_LOW_CPU=1)
   fi
   cc -O3 -Wall -Wextra -Werror "${av_cflags[@]}" "$scratch/direct_avc.c" "${av_libs[@]}" -o "$scratch/direct-avc"
+  if [[ $GA_CLUE_REUSE == on ]]; then
+    cc -O3 -Wall -Wextra -Werror "${av_cflags[@]}" "$scratch/direct_avc_reader.c" "${av_libs[@]}" -o "$scratch/direct-avc-reader"
+    sha256sum "$scratch/direct_avc_reader.c" "$scratch/direct-avc-reader"
+  fi
   sha256sum "$scratch/direct_avc.c" "$scratch/direct-avc" "$scratch/hd/"*.mp4
   pkg-config --modversion libavcodec
   native_test='greater-art/app/src/test/java/com/local/listentomusic/playback/CloudDirectAvcTest.kt'

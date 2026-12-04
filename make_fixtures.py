@@ -1838,6 +1838,46 @@ cleanup:
 """
 
 
+def reuse_avc_source():
+    """Keep the frozen packet/window loop; change only the lifetime and request transport."""
+    text = DIRECT_AVC_SOURCE
+    def change(old, new):
+        nonlocal text
+        if text.count(old) != 1: raise ValueError("Unexpected frozen reader: " + old[:75])
+        text = text.replace(old, new, 1)
+    change("#include <stdint.h>", "#include <stdint.h>\n#include <inttypes.h>")
+    change("static const AVRational micros", "static FILE *reply;\nstatic const AVRational micros")
+    # Keep the exact binary receipt on disk and the original Java parser (including EOF).
+    change("sizeof(out), stdout)", "sizeof(out), reply)")
+    change("sizeof(y), stdout)", "sizeof(y), reply)")
+    change("    struct timings timing = {0};\n", "")
+    change("if (argc < 6 || argc > 12 || (argc - 4) % 2 != 0)", "if (argc != 5)")
+    change("    for (int arg = 4; arg < argc; arg += 2) {\n"
+           "        int64_t start = strtoll(argv[arg], NULL, 10), end = strtoll(argv[arg + 1], NULL, 10);",
+           """    for (;;) {
+        int count = 0;
+        int command = scanf("%d", &count);
+        if (command == EOF && feof(stdin)) { status = 0; break; }
+        if (command != 1 || count < 1 || count > 4) goto cleanup;
+        struct timings timing = {0};
+        reply = fopen(argv[4], "wb");
+        if (!reply) goto cleanup;
+        for (int number = 0; number < count; number++) {
+        int64_t start, end;
+        if (scanf("%" SCNd64 " %" SCNd64, &start, &end) != 2) goto cleanup;""")
+    if text.count("(arg - 4) / 2") != 2: raise ValueError("Window receipt tags changed")
+    text = text.replace("(arg - 4) / 2", "number")
+    change("tagged_time('Z', 0) < 0 || fflush(stdout) != 0) goto cleanup;\n    status = 0;",
+           """tagged_time('Z', 0) < 0) goto cleanup;
+        int saved = fclose(reply); reply = NULL;
+        if (saved || putchar('K') == EOF || fflush(stdout)) goto cleanup;
+    }""")
+    change("cleanup:\n", "cleanup:\n    if (reply) fclose(reply);\n")
+    start=text.index("        int64_t start, end;"); end=text.index("        int saved = fclose(reply)",start)
+    text=text[:start]+"".join("    "+line for line in text[start:end].splitlines(keepends=True))+text[end:]
+    return text
+
+
 def descriptor_avc_source():
     """Change only input/output transport. Keep P57's decoder, windows and samples."""
     source = DIRECT_AVC_SOURCE
@@ -2350,6 +2390,9 @@ def prepare_direct_avc(scratch, android=False, stack=False):
         else:
             for filename, count in DIRECT_STACK_FIXTURES.items():
                 verified_stack_remux(assets / "hd" / filename, output / filename, count)
+    if not android and os.environ.get("GA_CLUE_REUSE") == "on":
+        with (scratch/"direct_avc_reader.c").open("x", encoding="utf-8") as output:
+            output.write(reuse_avc_source())
     name = "CloudDirectAvcAndroidTest.kt" if android else "CloudDirectAvcTest.kt"
     for path, body in [(scratch / "direct_avc.c", DIRECT_AVC_SOURCE),
                        (tests / name, source)]:
@@ -3007,7 +3050,16 @@ def clue_benchmark(scratch):
     if body.count(capture)!=1: raise ValueError("Unexpected retained-picture hook in the disposable scorer")
     body=body.replace(capture,"stackPictureFrame(time, grid)?.let { f -> frames.add(f); "
         "if (keepFadePixels) fadePixels[f]=ByteArray(grid.size) { grid[it].toInt().toByte() } }",1)
-    body=body.replace(marker,"\n".join(direct_avc_payload(kit,t) for t in ("CLUE","CLUE_CUT_FADE","CLUE_EXTEND","CLUE_HOST"))+"\n"+marker,1)
+    decoded="                    last = value\n                    outputs++"
+    if body.count(decoded)!=1: raise ValueError("Unexpected decoded frame timestamp receipt")
+    body=body.replace(decoded,decoded+"""
+                    decodedEvidence?.let { digest ->
+                        val witnessed=if (perturbNextObservedPts) value+1 else value
+                        perturbNextObservedPts=false
+                        digest.update(stamp.putLong(0,witnessed).array())
+                    }""",1)
+    body=body.replace(marker,"\n".join(direct_avc_payload(kit,t) for t in
+                      ("CLUE","CLUE_CUT_FADE","CLUE_EXTEND","READER_POOL","CLUE_HOST"))+"\n"+marker,1)
     kt.write_text(body,encoding="utf-8")
     print("CLUE_SOURCE compiledFixtureInputSha256="+hashlib.sha256(body.encode()).hexdigest(),flush=True)
     # This oracle runs outside the matcher and the timed scan. It sees the generator truth; the matcher does not.
@@ -3030,9 +3082,9 @@ def clue_benchmark(scratch):
             stamps[name]=pts
         return stamps[name]
     seen_pid=set()
-    def arm(which,kind,blind=False):
+    def arm(which,kind,blind=False,proof="off"):
         tree=gradle([suite+".shortPictureClueProbe"],dict(env,GA_CLUE_ARM=which,GA_CLUE_SET=kind,
-                   GA_CLUE_BLIND_REPLAY="on" if blind else "off"))
+                   GA_CLUE_BLIND_REPLAY="on" if blind else "off",GA_READER_PROOF=proof))
         if tree.get("tests")!="1" or tree.get("errors")!="0" or tree.get("failures")!="0":
             raise ValueError("Missing actual reference/companion experiment")
         result=[]
@@ -3051,6 +3103,12 @@ def clue_benchmark(scratch):
             row["canonical"]=tuple(values)
             held=wrong=0
             if not 0<int(row["scored"])<=int(row["decoded"])<=int(row["packets"]): raise ValueError("Missing decoder counts")
+            if which=="reuse":
+                if not (1<=int(row["maxActive"])<=2 and 1<=int(row["opens"])<=len(values)+1):
+                    faults.append(f"{g}: unbounded or missing native reader")
+                if g in ("3","0","clean") and not (int(row["opens"])==6 and int(row["reads"])>6):
+                    faults.append(f"{g}: a six-file scan did not reuse its readers")
+            elif int(row["opens"])!=int(row["reads"]): faults.append("Non-reusing control did not open per read")
             if g=="3" or (test_fades and g in ("0","clean")):
                 rate=(int(row["playbackLast"])-int(row["playbackFirst"]))*1e9/int(row["wallNs"])
                 print(f"CLUE_HOST_LOAD arm={which} group={g} framesPerSecond={rate:.2f} load=independent-1080p30-decode",flush=True)
@@ -3059,7 +3117,7 @@ def clue_benchmark(scratch):
                 if which=="baseline" and (values!=[132,24225,-17676,None,None] or int(row["decoded"])!=5154 or int(row["scored"])!=5040):
                     raise ValueError("Existing six-file scorer or decoded baseline diverged")
                 if which!="baseline" and int(row["lead"]) not in (0,1,2): faults.append("no chosen reference clue")
-            if which in ("adaptive","cutfade"):
+            if which in ("adaptive","cutfade","reuse"):
                 if int(row["lead"])>=0 and any(int(b)-int(a)!=6_000_000 for a,b in
                         (w.split(":") for w in row["windows"].split(","))):
                     raise ValueError("Search used a different length than six seconds")
@@ -3079,7 +3137,7 @@ def clue_benchmark(scratch):
                             raise ValueError("Extended a region without weak evidence")
                     if steps[-1][6]=="multi" and values[int(slot)-1] is not None:
                         faults.append(f"{g}/{slot}: accepted an unresolved frame choice")
-                    if which=="cutfade" and g in ("0","clean") and truth[g][int(slot)-1] is not None and values[int(slot)-1] is not None:
+                    if which in ("cutfade","reuse") and g in ("0","clean") and truth[g][int(slot)-1] is not None and values[int(slot)-1] is not None:
                         last=steps[-1]; note=last[7].split(".")
                         if g=="0" and not (last[2]=="cut-and-fade" and last[6]=="one" and note[0]=="cut-and-fade" and
                                 min(map(int,last[1].split(".")))>=6 and len(note)==5 and min(map(int,note[1:4]))>=2 and
@@ -3097,7 +3155,7 @@ def clue_benchmark(scratch):
                 expected=Fraction(wanted,1_000_000)
                 n,bad,d=clue_frame_errors(ref,other,expected,Fraction(v,1_000_000))
                 held+=n; wrong+=bad
-                if which=="cutfade":
+                if which in ("cutfade","reuse"):
                     raw_slot=order.index(i)+1
                     rival=dict(x.split("=",1) for x in row["rivals"].split(";") if x!="-").get(str(raw_slot),"").split(":")
                     if len(rival)!=7 or abs(int(rival[0])-int(rival[2]))<250_000 or not float(rival[1])-float(rival[3])>=.065:
@@ -3121,7 +3179,9 @@ def clue_benchmark(scratch):
         return result,faults
     extension=os.environ.get("GA_CLUE_EXTENSION")=="on"
     test_fades=os.environ.get("GA_CLUE_CUT_FADE")=="on"
-    candidate="cutfade" if test_fades else "adaptive" if extension else "clue"
+    test_reuse=os.environ.get("GA_CLUE_REUSE")=="on"
+    if test_reuse and not (extension and test_fades): raise ValueError("P74 requires frozen cut/fade checks")
+    candidate="reuse" if test_reuse else "cutfade" if test_fades else "adaptive" if extension else "clue"
     def first(which):
         if not extension: return arm(which,"first")
         main,main_errors=arm(which,"cutMain" if test_fades else "mainControls")
@@ -3137,18 +3197,22 @@ def clue_benchmark(scratch):
               f"pids={main[0]['pid']},{mixed[0]['pid']}",flush=True)
         return main+mixed,main_errors+mixed_errors
     first_base,bad_b=first("baseline")
-    if extension:
+    if test_reuse and bad_b: raise ValueError("Unqualified eight-second control: "+repr(bad_b))
+    if extension and not test_reuse:
         prior,prior_faults=first("clue")
         if sorted(prior_faults)!=["0/1: expected 20000, got None","0/2: expected -20000, got None"]:
             raise ValueError("Did not reproduce both archived P71 misses with the frozen judge: "+repr(prior_faults))
-        if first_base[-1]["offsetUs"]!="12500,-20833,null,null,null":
-            raise ValueError("Original mixed-control answers changed")
+    if extension and first_base[-1]["offsetUs"]!="12500,-20833,null,null,null":
+        raise ValueError("Original mixed-control answers changed")
     def p72_faults(kind):
         missed={"mixed":[("0",1,20000),("0",2,-20000)],"cleanOnly":[("clean",1,500000),("clean",2,250000),
                 ("clean",4,1000000),("clean",5,1500000)],"six":[]}
         rows=sum(missed.values(),[]) if kind=="all" else missed[kind]
         return sorted(f"{g}/{i}: expected {w}, got None" for g,i,w in rows)
-    if test_fades:
+    if test_reuse:
+        first_previous,previous_errors=first("cutfade")
+        if previous_errors: raise ValueError("Frozen P73 failed before the candidate: "+repr(previous_errors))
+    elif test_fades:
         first_previous,previous_errors=first("adaptive")
         if sorted(previous_errors)!=p72_faults("all"): raise ValueError("Frozen P72 did not reproduce exactly its six misses: "+repr(previous_errors))
     first_clue,bad_c=first(candidate)
@@ -3166,6 +3230,33 @@ def clue_benchmark(scratch):
         recovered=sum(r["heldoutN"] for r in first_clue if r["group"] in ("0","clean"))
         if (sum(r["heldoutN"] for r in first_clue),recovered,sum(r["wrongN"] for r in first_clue))!=(1548,864,0):
             raise ValueError("Incomplete independent frame coverage")
+        if test_reuse:
+            keys=("group","canonical","reasons","lead","windows","reads","packets","decoded","scored","trials","rivals")
+            def answers(rows): return {r["group"]:tuple(r[k] for k in keys) for r in rows}
+            if answers(first_previous)!=answers(first_clue): raise ValueError("Reader changed a P73 decision or evidence plan")
+            # Additional proof-only scans; never count fingerprinting or deliberate mutations as cold timings.
+            stock,stock_bad=arm("cutfade","first",proof="exact")
+            pool,pool_bad=arm("reuse","first",proof="exact")
+            if stock_bad or pool_bad or answers(stock)!=answers(pool) or answers(pool)!=answers(first_clue):
+                raise ValueError("Proof scans changed match decisions, coverage or controls")
+            def fingerprints(rows):
+                receipt={}
+                for row in rows:
+                    g=row["group"]; pieces=row["evidence"].split(";")
+                    if len(pieces)!=len(truth[g])+1 or not all(re.fullmatch(r"\d+=[0-9a-f]{64}",p) for p in pieces):
+                        raise ValueError("Missing per-input D/packet/luma/selected-frame fingerprints")
+                    for i,p in enumerate(pieces):
+                        slot,digest=p.split("=")
+                        if int(slot)!=i: raise ValueError("Unbound input fingerprint")
+                        receipt[g,i]=digest
+                return receipt
+            ref_proof=fingerprints(stock); new_proof=fingerprints(pool)
+            if ref_proof!=new_proof: raise ValueError("Per-file native or selected frame evidence diverged")
+            mutant,mut_bad=arm("reuse","mixed",proof="mutate-pts")
+            mutated=fingerprints(mutant)
+            if mut_bad or answers(mutant)!={"0":answers(pool)["0"]} or any(ref_proof[k]==v for k,v in mutated.items()):
+                raise ValueError("The independent evidence check missed a changed decoded timestamp")
+            print(f"READER_PROOF files={len(ref_proof)} exact=true alteredPtsDetected={len(mutated)}",flush=True)
         for g,answers in truth.items():
             names=([f"hd/{s}.mp4" for s in clean] if g=="clean" else
                    ["hd/reference.mp4","hd/edited-offsets.mp4"] if g=="edit" else
@@ -3181,11 +3272,11 @@ def clue_benchmark(scratch):
                 alias=aliases/f"{g}-{dest}.mp4"
                 os.link(original,alias)
                 if not os.path.samefile(original,alias): raise ValueError("Blind input bytes not preserved")
-        blinded,blind_faults=arm("cutfade","first",blind=True)
+        blinded,blind_faults=arm(candidate,"first",blind=True)
         if blind_faults or {r["group"]:r["canonical"] for r in blinded}!={r["group"]:r["canonical"] for r in first_clue}:
             raise ValueError("Blind alias and slot-order control failed: "+repr(blind_faults))
         print("CUT_FADE_IDENTITY heldout=1548 recovered=864 wrong=0 blindOrderSame=true",flush=True)
-        methods=("baseline","adaptive","cutfade")
+        methods=("baseline","cutfade","reuse") if test_reuse else ("baseline","adaptive","cutfade")
         kinds={"six":"3","mixed":"0","cleanOnly":"clean"}
         firsts=dict(zip(methods,(first_base,first_previous,first_clue),strict=True))
         samples={(m,k):[int(next(r["wallNs"] for r in firsts[m] if r["group"]==g))] for m in methods for k,g in kinds.items()}
@@ -3204,8 +3295,12 @@ def clue_benchmark(scratch):
                 v=samples[m,k]
                 print(f"CUT_FADE_TIMING arm={m} group={kinds[k]} coldPairs={len(v)} medianMs={median(v)/1e6:.3f} "
                       f"slowestMs={max(v)/1e6:.3f} allMs={','.join(f'{n/1e6:.3f}' for n in v)}",flush=True)
-        gain=100*(1-median(samples["cutfade","six"])/median(samples["baseline","six"]))
-        print(f"CUT_FADE_GATE accuracy=pass target=20 savingPct={gain:.3f} device=false",flush=True)
+        gain=100*(1-median(samples[candidate,"six"])/median(samples["baseline","six"]))
+        if test_reuse:
+            saving=(median(samples["cutfade","six"])-median(samples["reuse","six"]))/1e6
+            print(f"READER_GATE accuracy=pass target=20 savingPct={gain:.3f} savedVsP73Ms={saving:.3f} device=false",flush=True)
+            if saving<=0: raise ValueError("Reader reuse did not improve on P73")
+        else: print(f"CUT_FADE_GATE accuracy=pass target=20 savingPct={gain:.3f} device=false",flush=True)
         if gain<20: raise ValueError("Host screen below 20 percent; do not promote on timing")
         return
     for pair in range(1,5):

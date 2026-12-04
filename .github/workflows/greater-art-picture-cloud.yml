@@ -38,6 +38,7 @@ on:
           - direct-avc-distinctive-clip
           - direct-avc-weak-sections
           - direct-avc-cut-fade
+          - direct-avc-reader-reuse
           - direct-avc-stack-jank
           - direct-avc-stack-scan
           - direct-avc-stack-controls

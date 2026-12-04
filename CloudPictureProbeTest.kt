@@ -4647,8 +4647,10 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
 /* GA_DIRECT_AVC_CLUE_HOST_BEGIN
     @Test fun shortPictureClueProbe() {
         val arm=requireNotNull(System.getenv("GA_CLUE_ARM"))
-        check(arm in listOf("baseline","clue","adaptive","cutfade"))
-        keepFadePixels=arm=="cutfade"
+        check(arm in listOf("baseline","clue","adaptive","cutfade","reuse"))
+        keepFadePixels=arm=="cutfade" || arm=="reuse"
+        val proofMode=System.getenv("GA_READER_PROOF")
+        val prove=proofMode=="exact" || proofMode=="mutate-pts"
         val group=requireNotNull(System.getenv("GA_CLUE_SET"))
         val groups=when(group) {
             "six" -> listOf("3")
@@ -4692,8 +4694,25 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
             val deadline=begin+45_000_000_000L
             val clock={ checkDeadline(deadline) }
             val all=ArrayList<Read>()
+            val pool=if (arm=="reuse") ActiveReaders(paths.first(),root,deadline) else null
+            try {
+            val receipts=sortedMapOf<Int,MessageDigest>()
             fun acquire(path:String,plan:List<StackPictureWindow>):List<StackPictureFrame> {
-                val r=read(path,plan,deadline); all.add(r); return r.frames
+                decodedEvidence=if (prove) MessageDigest.getInstance("SHA-256") else null
+                perturbNextObservedPts=proofMode=="mutate-pts"
+                val r=pool?.fetch(path,plan) ?: read(path,plan,deadline)
+                all.add(r)
+                if (prove) {
+                    val slot=paths.indexOf(path)
+                    check(slot>=0)
+                    val hash=receipts.getOrPut(slot) { MessageDigest.getInstance("SHA-256") }
+                    // RawHash covers every native luma sample + PTS. D includes preroll; selectedHash covers the scorer input.
+                    val line=listOf(plan,r.packets,r.output,r.raw,r.frames.size,r.packetHash,
+                        hex(requireNotNull(decodedEvidence)),r.rawHash,selectedHash(plan,r.frames)).joinToString("|")+"\n"
+                    hash.update(line.toByteArray(Charsets.UTF_8))
+                    decodedEvidence=null
+                }
+                return r.frames
             }
             val original=stackPictureWindows(duration,quick)
             val ref=acquire(paths.first(),original)
@@ -4735,6 +4754,7 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
                 val fit=softFit(refUsed,other,windows,coarse,hard,deadline)
                 offsets.add(fit.us); reasons.add(fit.reason)
             }
+            pool?.close()
             clock()
             val elapsed=System.nanoTime()-begin
             val loadLast=outputFrames.get()
@@ -4745,10 +4765,83 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
                 "packets=${all.sumOf { it.packets }} decoded=${all.sumOf { it.output }} scored=${all.sumOf { it.frames.size }} " +
                 "seekNs=${all.sumOf { it.seekNs }} decodeNs=${all.sumOf { it.decodeNs }} gridNs=${all.sumOf { it.lumaNs }} " +
                 "outsideReadNs=${elapsed-all.sumOf { it.nativeNs+it.sampleNs }} trials=${trials.joinToString(";").ifEmpty { "-" }} "+
-                "rivals=${rivals.joinToString(";").ifEmpty { "-" }}")
+                "rivals=${rivals.joinToString(";").ifEmpty { "-" }} opens=${pool?.opened ?: all.size} " +
+                "maxActive=${pool?.peak ?: 1} evidence=${receipts.entries.joinToString(";") { "${it.key}=${hex(it.value)}" }.ifEmpty { "-" }}")
+            } finally { pool?.close(); decodedEvidence=null }
             } finally {
                 if (load!=null) { load.destroy(); if (!load.waitFor(2,TimeUnit.SECONDS)) load.destroyForcibly().waitFor() }
             }
         }
     }
 GA_DIRECT_AVC_CLUE_HOST_END */
+
+/* GA_DIRECT_AVC_READER_POOL_BEGIN
+    private var decodedEvidence: MessageDigest? = null
+    private var perturbNextObservedPts=false
+
+    // One leader and one companion, in series. A cold trial owns all handles it opens.
+    private inner class ActiveReaders(val leader:String, val home:Path, val deadline:Long) : AutoCloseable {
+        private val sessions=LinkedHashMap<String,Session>()
+        private val watchdog=java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+            Thread(r,"synthetic-reader-deadline").apply { isDaemon=true }
+        }.apply { removeOnCancelPolicy=true }
+        var opened=0
+            private set
+        var peak=0
+            private set
+        private var closed=false
+
+        inner class Session(name:String) : AutoCloseable {
+            val out=Files.createTempFile(home,"session-", ".frames")
+            val process=try {
+                val hd=name.startsWith("hd/")
+                ProcessBuilder(home.resolve("direct-avc-reader").toString(),home.resolve(name).toString(),
+                    if (hd) "1920" else "320",if (hd) "1080" else "192",out.toString())
+                    .redirectError(ProcessBuilder.Redirect.INHERIT).start()
+            } catch (e:java.io.IOException) { Files.deleteIfExists(out); throw e }
+            private val alarm=watchdog.schedule({ process.destroyForcibly(); Unit },
+                (deadline-System.nanoTime()).coerceAtLeast(0L),TimeUnit.NANOSECONDS)
+            private val commands=process.outputStream.bufferedWriter(Charsets.US_ASCII)
+            fun request(plan:List<StackPictureWindow>) {
+                require(plan.size in 1..4)
+                commands.write(plan.joinToString(" ",prefix="${plan.size} ",postfix="\n") { "${it.startUs} ${it.endUs}" })
+                commands.flush()
+                check(process.inputStream.read()=='K'.code) { "Reusable native reader refused a window" }
+            }
+            override fun close() {
+                try {
+                    commands.close()
+                    check(process.waitFor((deadline-System.nanoTime()).coerceAtLeast(0L),TimeUnit.NANOSECONDS)
+                        && process.exitValue()==0) { "Native reader did not close inside its scan" }
+                } finally {
+                    alarm.cancel(false)
+                    if (process.isAlive) process.destroyForcibly()
+                    process.inputStream.close()
+                    Files.deleteIfExists(out)
+                }
+            }
+        }
+        fun fetch(name:String,plan:List<StackPictureWindow>):Read {
+            check(!closed); checkDeadline(deadline)
+            val start=System.nanoTime()
+            val session=sessions[name] ?: run {
+                if (name!=leader) sessions.keys.firstOrNull { it!=leader }?.let { old ->
+                    sessions.remove(old)!!.close()
+                }
+                Session(name).also { sessions[name]=it; opened++; peak=maxOf(peak,sessions.size); check(peak<=2) }
+            }
+            session.request(plan)
+            val nativeNs=System.nanoTime()-start
+            return DataInputStream(Files.newInputStream(session.out).buffered()).use {
+                parse(it,plan,deadline).copy(nativeNs=nativeNs)
+            }
+        }
+        override fun close() {
+            if (closed) return
+            closed=true
+            val remaining=sessions.values.toList()
+            try { remaining.firstOrNull()?.close() }
+            finally { try { remaining.getOrNull(1)?.close() } finally { watchdog.shutdownNow() } }
+        }
+    }
+GA_DIRECT_AVC_READER_POOL_END */
