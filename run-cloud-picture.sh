@@ -20,6 +20,20 @@ test_apk="$android_project/app/build/outputs/apk/androidTest/debug/app-debug-and
 component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
+if [[ $mode == direct-avc-tail-proof ]]; then
+  qa_sha=$(git -C "$source_root" rev-parse HEAD)
+  [[ $qa_sha == "${GA_PROBE_SOURCE:?}" ]]
+  free_kib=$(df -Pk "${RUNNER_TEMP:?}" | awk 'NR == 2 { print $4 }')
+  ram_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  printf 'TAIL_PREFLIGHT host=%s ramKiB=%s diskKiB=%s expectedScratchMiB<300\n' "$RUNNER_ENVIRONMENT" "$ram_kib" "$free_kib"
+  (( free_kib >= 1024*1024 && ram_kib >= 1024*1024 ))
+  if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null || ! pkg-config --exists libavformat libavcodec libavutil; then
+    sudo apt-get update -qq
+    sudo apt-get install -y --no-install-recommends ffmpeg pkg-config libavformat-dev libavcodec-dev libavutil-dev
+  fi
+  python3 -B "$kit/reader_tail_proof.py"
+  exit 0
+fi
 clue_check=false
 export GA_CLUE_EXTENSION=off
 export GA_CLUE_CUT_FADE=off
