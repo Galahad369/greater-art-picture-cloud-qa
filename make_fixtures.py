@@ -3023,6 +3023,148 @@ def clue_frame_errors(reference_pts, target_pts, wanted, actual):
     return len(points), sum(v!=0 for v in changes), max(map(abs,changes))
 
 
+def stage_preroll_trace(body):
+    """Copy the existing completed native receipt. Never change the packets, decoder or scorer."""
+    edits = [
+        ("ActiveReaders(paths.first(),root,deadline) else null",
+         """ActiveReaders(paths.first(),root,deadline) { path, plan, receipt, number ->
+                val slot=paths.indexOf(path)
+                check(slot>=0)
+                val directory=Files.createDirectories(root.resolve("preroll-trace").resolve(g).resolve(slot.toString()))
+                val suffix=plan.joinToString("_") { "${it.startUs}-${it.endUs}" }
+                Files.copy(receipt,directory.resolve("$number@${suffix}.frames"))
+            } else null"""),
+        ("class ActiveReaders(val leader:String, val home:Path, val deadline:Long)",
+         "class ActiveReaders(val leader:String, val home:Path, val deadline:Long, "
+         "val observe:(String,List<StackPictureWindow>,Path,Int)->Unit)"),
+        ("inner class Session(name:String) : AutoCloseable {",
+         "inner class Session(name:String) : AutoCloseable {\n            var reports=0"),
+        ("            session.request(plan)\n",
+         "            session.request(plan)\n            observe(name,plan,session.out,session.reports++)\n"),
+    ]
+    for old,new in edits:
+        if body.count(old)!=1: raise ValueError("P74 observer anchor changed: "+old)
+        body=body.replace(old,new,1)
+    return body
+
+
+def read_preroll_receipt(data, plan):
+    """Parse P74's big-endian window/packet/decoded/luma records, including frames outside the window."""
+    at=0; windows=[]; current=None; footer=[]; packets=0
+    while at<len(data):
+        if at+9>len(data): raise ValueError("Truncated native timestamp")
+        tag=chr(data[at]); t=int.from_bytes(data[at+1:at+9],"big",signed=True); at+=9
+        if tag=="W" and not footer and current is None and t==len(windows)<len(plan):
+            current=({},{}); windows.append(current)
+        elif tag=="P" and current is not None:
+            packets+=1
+        elif tag=="D" and current is not None:
+            decoded,raw=current; start,end=plan[len(windows)-1]
+            if decoded and t<=next(reversed(decoded)): raise ValueError("Non-increasing frame timestamps")
+            decoded[t]="lead" if t<start else "tail" if t>=end else "picture"
+        elif tag=="F" and current is not None and at+GRID<=len(data):
+            decoded,raw=current
+            if not decoded or next(reversed(decoded))!=t or decoded[t]!="picture" or t in raw:
+                raise ValueError("Unbound or repeated luma record")
+            raw[t]=data[at:at+GRID]; at+=GRID
+        elif tag=="E" and current is not None and t==len(windows)-1:
+            decoded,raw=current
+            if not decoded or {p for p,kind in decoded.items() if kind=="picture"}!=raw.keys():
+                raise ValueError("Not every in-window frame has its native grid")
+            current=None
+        elif current is None and len(windows)==len(plan) and len(footer)<5 and tag=="SRCLZ"[len(footer)] and t>=0:
+            if tag=="Z" and (t!=0 or at!=len(data)): raise ValueError("Invalid end of receipt")
+            footer.append(t)
+        else: raise ValueError("Unexpected native record: "+tag)
+    if len(footer)!=5: raise ValueError("Missing native footer")
+    return windows,packets,footer[2]
+
+
+def preroll_file_metrics(requests, witness=None):
+    """Scope frame identity to ONE input in ONE scan. Do not use fixture names as evidence."""
+    from collections import Counter
+    totals=Counter(); previous={}; prior_lead=set(); prior_raw={}; search=set(); search_lead=set()
+    for req,windows in enumerate(requests):
+        seen_this={}; lead_this=set(); raw_this={}
+        for window,(decoded,raw) in enumerate(windows):
+            d=set(decoded); lead={t for t,k in decoded.items() if k=="lead"}
+            tail={t for t,k in decoded.items() if k=="tail"}
+            totals.update(windows=1,decoded=len(d),lead=len(lead),tail=len(tail),picture=len(raw),
+                          crossRequest=len(d & previous.keys()),withinRequestOnly=len((d & seen_this.keys())-previous.keys()),
+                          repeatLead=len(lead & previous.keys()),leadTwice=len(lead & prior_lead),
+                          fromSearch=len(d & search),fromSearchToLead=len(lead & search),
+                          searchLeadAgain=len(lead & search_lead),priorLeadNowPicture=len(raw.keys() & prior_lead),
+                          previousGrid=len(raw.keys() & prior_raw.keys()),
+                          cachedPictureWindows=int(bool(raw) and raw.keys()<=prior_raw.keys()),
+                          decodedWindows=int(bool(raw) and raw.keys()<=previous.keys()))
+            for t,grid in raw.items():
+                if (t in prior_raw and grid!=prior_raw[t]) or (t in raw_this and grid!=raw_this[t]):
+                    raise ValueError("Equal PTS, different picture bytes in the same file")
+            if witness is not None and d & previous.keys():
+                # Preserve the source PTS and previous/current role so a partial GOP cannot masquerade as a cache hit.
+                witness(req,window,[(t,previous[t],k) for t,k in decoded.items() if t in previous])
+            seen_this.update(decoded); lead_this.update(lead); raw_this.update(raw)
+        if req==0: search=set(seen_this); search_lead=set(lead_this)
+        previous.update(seen_this); prior_lead.update(lead_this); prior_raw.update(raw_this)
+    totals["reads"]=len(requests)
+    return totals
+
+
+def challenge_preroll_trace():
+    def record(t,n): return t.encode()+int(n).to_bytes(8,"big",signed=True)
+    def receipt():
+        return (record("W",0)+record("P",10)+record("D",10)+record("P",20)+record("D",20)+
+                record("F",20)+bytes(GRID)+record("P",30)+record("D",30)+record("E",0)+
+                b"".join(record(t,0) for t in "SRCLZ"))
+    data=receipt(); w,p,_=read_preroll_receipt(data,[(20,30)])
+    if p!=3 or tuple(w[0][0].values())!=("lead","picture","tail"): raise ValueError("Region control failed")
+    shifted=({10:"lead",20:"lead",30:"picture"},{30:bytes(GRID)})
+    same=preroll_file_metrics([w,[shifted]]); separate=preroll_file_metrics([[shifted]])
+    if (same["crossRequest"],same["leadTwice"],same["fromSearchToLead"],same["previousGrid"],
+        separate["fromSearch"],preroll_file_metrics([w,w])["cachedPictureWindows"])!=(3,1,2,0,0,1):
+        raise ValueError("Missed a known duplicate or counted timestamps from a different file")
+    for corrupt in (data[:-3],data.replace(record("D",20),record("D",21),1)):
+        try: read_preroll_receipt(corrupt,[(20,30)])
+        except ValueError: continue
+        raise ValueError("Corrupted observer control passed")
+    print("PREROLL_CONTROL knownOverlap=true separateFiles=true changedPtsRejected=true truncatedRejected=true",flush=True)
+
+
+def report_preroll_trace(root,rows,truth):
+    from collections import Counter
+    for row in rows:
+        g=row["group"]; total=Counter()
+        for slot in range(len(truth[g])+1):
+            folder=root/g/str(slot)
+            receipts=sorted(folder.glob("*.frames"),key=lambda x:int(x.stem.split("@")[0]))
+            if not receipts: raise ValueError("Missing trace for a file")
+            requests=[]; packets=0; codec=0
+            for i,f in enumerate(receipts):
+                n,spans=f.stem.split("@")
+                if int(n)!=i: raise ValueError("Missing or repeated same-file request")
+                plan=[tuple(map(int,w.split("-"))) for w in spans.split("_")]
+                if any(len(w)!=2 or not 0<=w[0]<w[1] for w in plan): raise ValueError("Invalid window label")
+                windows,p,c=read_preroll_receipt(f.read_bytes(),plan)
+                requests.append(windows); packets+=p; codec+=c
+                for j,((d,raw),(lo,hi)) in enumerate(zip(windows,plan,strict=True)):
+                    print(f"PREROLL_WINDOW group={g} slot={slot} request={i} window={j} startUs={lo} endUs={hi} "
+                          f"firstPts={next(iter(d))} lastPts={next(reversed(d))} decoded={len(d)} raw={len(raw)}",flush=True)
+            def witness(req,window,shared):
+                for first in range(0,len(shared),64):
+                    pts=",".join(f"{t}:{old[0]}{new[0]}" for t,old,new in shared[first:first+64])
+                    print(f"PREROLL_REPEAT group={g} slot={slot} request={req} window={window} "
+                          f"batch={first//64} ptsUs={pts}",flush=True)
+            m=preroll_file_metrics(requests,witness);m["packets"]=packets;m["codecNs"]=codec
+            total.update(m)
+            print(f"PREROLL_FILE group={g} slot={slot} "+" ".join(f"{k}={v}" for k,v in m.items()),flush=True)
+        if (total["reads"],total["decoded"],total["packets"],total["codecNs"])!=tuple(
+                int(row[k]) for k in ("reads","decoded","packets","decodeNs")):
+            raise ValueError("Trace does not reconcile to P74 native work")
+        if total["decoded"]!=total["lead"]+total["picture"]+total["tail"]:
+            raise ValueError("Unclassified decoded frame")
+        print(f"PREROLL_GROUP group={g} "+" ".join(f"{k}={v}" for k,v in total.items()),flush=True)
+
+
 def clue_benchmark(scratch):
     if (os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted" or os.environ.get("GITHUB_ACTIONS")!="true" or
             os.environ.get("GA_PROBE_MODE")!="direct-avc-soft-match" or
@@ -3060,6 +3202,10 @@ def clue_benchmark(scratch):
                     }""",1)
     body=body.replace(marker,"\n".join(direct_avc_payload(kit,t) for t in
                       ("CLUE","CLUE_CUT_FADE","CLUE_EXTEND","READER_POOL","CLUE_HOST"))+"\n"+marker,1)
+    trace_preroll=os.environ.get("GA_PREROLL_TRACE")=="on"
+    if trace_preroll:
+        challenge_preroll_trace()
+        body=stage_preroll_trace(body)
     kt.write_text(body,encoding="utf-8")
     print("CLUE_SOURCE compiledFixtureInputSha256="+hashlib.sha256(body.encode()).hexdigest(),flush=True)
     # This oracle runs outside the matcher and the timed scan. It sees the generator truth; the matcher does not.
@@ -3196,6 +3342,14 @@ def clue_benchmark(scratch):
               f"mixedMs={int(mixed[0]['wallNs'])/1e6:.2f} mixedUs={mixed[0]['offsetUs']} "
               f"pids={main[0]['pid']},{mixed[0]['pid']}",flush=True)
         return main+mixed,main_errors+mixed_errors
+    if trace_preroll:
+        if not test_reuse: raise ValueError("Overlap trace must use the frozen P74 native reader")
+        rows,faults=arm("reuse","first",proof="exact")
+        if faults or (sum(r["heldoutN"] for r in rows),sum(r["wrongN"] for r in rows))!=(1548,0):
+            raise ValueError("Incomplete or changed P74 evidence: "+repr(faults))
+        report_preroll_trace(scratch/"preroll-trace",rows,truth)
+        print("PREROLL_DONE cases=10 rejections=9 wrong=0 heldout=1548 traceOnly=true speedMeasured=false",flush=True)
+        return
     first_base,bad_b=first("baseline")
     if test_reuse and bad_b: raise ValueError("Unqualified eight-second control: "+repr(bad_b))
     if extension and not test_reuse:

@@ -24,6 +24,8 @@ clue_check=false
 export GA_CLUE_EXTENSION=off
 export GA_CLUE_CUT_FADE=off
 export GA_CLUE_REUSE=off
+export GA_PREROLL_TRACE=off
+if [[ $mode == direct-avc-preroll-overlap ]]; then export GA_PREROLL_TRACE=on; mode=direct-avc-reader-reuse; fi
 if [[ $mode == direct-avc-reader-reuse ]]; then export GA_CLUE_REUSE=on; mode=direct-avc-cut-fade; fi
 if [[ $mode == direct-avc-cut-fade ]]; then export GA_CLUE_CUT_FADE=on; mode=direct-avc-weak-sections; fi
 if [[ $mode == direct-avc-weak-sections ]]; then export GA_CLUE_EXTENSION=on; fi
