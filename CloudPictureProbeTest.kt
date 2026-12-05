@@ -4241,7 +4241,7 @@ GA_DIRECT_AVC_BOUNDARY_END */
     private fun clueSignature(frames: List<StackPictureFrame>, w: StackPictureWindow): List<StackPictureFrame> =
         (w.startUs+65_000L until w.endUs-65_000L step 125_000L).mapNotNull { clueNearest(frames,it) }
     private fun choosePictureClue(frames: List<StackPictureFrame>, original: List<StackPictureWindow>,
-                                  checkTime: () -> Unit, sixSeconds: Boolean = false): PictureClue? {
+                                  checkTime: () -> Unit, sixSeconds: Boolean = false, beforeAfter: Boolean = false): PictureClue? {
         if (original.size != 3) return null
         val choices = original.map { w ->
             val block = frames.filter { it.timeUs in w.startUs until w.endUs }
@@ -4254,6 +4254,12 @@ GA_DIRECT_AVC_BOUNDARY_END */
                     if (b.timeUs-prior > 180_000L) changes.add(b.timeUs)
                     prior = b.timeUs
                 }
+            }
+            if (beforeAfter) {
+                val stable=pairedCutIndices(block).map { block[it].timeUs }
+                // Do not double-count the first cut in a fast sequence as a motion event.
+                changes.removeAll { t->stable.any { kotlin.math.abs(it-t)<=55_000L } }
+                changes.addAll(stable)
             }
             var best = w
             var merit = Double.NEGATIVE_INFINITY
@@ -4291,7 +4297,8 @@ GA_DIRECT_AVC_BOUNDARY_END */
         return PictureClue(choices.map { it.first },lead)
     }
     private fun findPictureClue(primary: List<StackPictureFrame>, lead: StackPictureWindow,
-                                other: List<StackPictureFrame>, max: Long, checkTime: () -> Unit): Long? {
+                                other: List<StackPictureFrame>, max: Long, checkTime: () -> Unit,
+                                receipt: ((String)->Unit)? = null): Long? {
         val sig=clueSignature(primary,lead)
         if (sig.size<16) return null
         val scores=(-max..max step 20_000L).map { shift ->
@@ -4300,10 +4307,210 @@ GA_DIRECT_AVC_BOUNDARY_END */
             shift to if (sims.size*10>=sig.size*9) sims.average() else -1.0
         }
         val best=scores.maxBy { it.second }
-        val rival=scores.filter { kotlin.math.abs(it.first-best.first)>=250_000L }.maxOf { it.second }
-        return best.first.takeIf { best.second>=.76 && best.second-rival>=.065 }
+        val rival=scores.filter { kotlin.math.abs(it.first-best.first)>=250_000L }.maxBy { it.second }
+        if (receipt!=null) {
+            val witness=sig.mapNotNull { a ->
+                val hit=clueNearest(other,a.timeUs+best.first) ?: return@mapNotNull null
+                val alt=clueNearest(other,a.timeUs+rival.first) ?: return@mapNotNull null
+                (clueDot(a,hit)-clueDot(a,alt)) to listOf(a.timeUs,hit.timeUs,alt.timeUs)
+            }.maxByOrNull { it.first }
+            receipt(listOf(best.first,best.second,rival.first,rival.second).joinToString(":")+":"+
+                (witness?.second?.joinToString(":") ?: "no-common-frame"))
+        }
+        return best.first.takeIf { best.second>=.76 && best.second-rival.second>=.065 }
     }
 GA_DIRECT_AVC_CLUE_END */
+
+/* GA_DIRECT_AVC_CLUE_CUT_FADE_BEGIN
+    private var keepFadePixels=false
+    // Only the test candidate retains the already decoded 16x16 luma bytes. Never a second decode.
+    private val fadePixels=java.util.IdentityHashMap<StackPictureFrame,ByteArray>()
+    private fun pictureMedian(v: List<Double>):Double {
+        val s=v.sorted()
+        return (s[(s.size-1)/2]+s[s.size/2])/2
+    }
+    private fun measuredStep(f:List<StackPictureFrame>):Long? {
+        val s=f.zipWithNext { x,y -> y.timeUs-x.timeUs }.filter { it in 1L..125_000L }.sorted()
+        return s.getOrNull(s.size/2)
+    }
+    private fun pairedCutIndices(f:List<StackPictureFrame>):List<Int> {
+        val dt=measuredStep(f) ?: return emptyList()
+        return (2 until f.size-1).filter { i ->
+            (i-1..i+1).all { j->f[j].timeUs-f[j-1].timeUs in dt/2..3*dt/2 } &&
+                clueDot(f[i-1],f[i])<.50 && clueDot(f[i-2],f[i-1])>=.98 && clueDot(f[i],f[i+1])>=.98
+        }
+    }
+    // Equal cadence only. A unique ordered pair identifies a cut; a timestamp alone cannot.
+    private fun fastCutFit(ref:List<StackPictureFrame>,other:List<StackPictureFrame>,plan:List<StackPictureWindow>,
+                           original:Long,deadline:Long):SoftFit? {
+        val cuts=pairedCutIndices(ref)
+        if (cuts.zipWithNext().count { (x,y)->ref[y].timeUs-ref[x].timeUs in 1L..180_000L }<6) return null
+        val targets=pairedCutIndices(other)
+        val shifts=List(plan.size) { mutableListOf<Double>() }
+        val used=HashSet<Int>()
+        for (i in cuts) {
+            checkDeadline(deadline)
+            val r=plan.indexOfFirst { ref[i-1].timeUs>=it.startUs && ref[i].timeUs<it.endUs }
+            if (r<0) continue
+            val hits=targets.filter { j->
+                kotlin.math.abs(other[j].timeUs-ref[i].timeUs)<=quick.maxShiftUs &&
+                    clueDot(ref[i-1],other[j-1])>=.94 && clueDot(ref[i],other[j])>=.94
+            }
+            if (hits.isEmpty()) continue
+            if (hits.size!=1 || !used.add(hits.single())) return SoftFit(null,"cutpair-ambiguous")
+            shifts[r].add((other[hits.single()].timeUs-ref[i].timeUs).toDouble())
+        }
+        val counts=IntArray(plan.size) { shifts[it].size }
+        if (counts.any { it<6 }) return SoftFit(null,"cutpair-unsupported",counts)
+        val center=pictureMedian(shifts.map(::pictureMedian))
+        val within=shifts.flatten().maxOf { kotlin.math.abs(it-center) }
+        if (within>1_000 || kotlin.math.abs(center-original)>(measuredStep(ref) ?: 0))
+            return SoftFit(null,"cutpair-inconsistent",counts)
+        return SoftFit(center.roundToLong(),"cutpair",counts,within.roundToLong())
+    }
+    // The median of 16 local measurements prevents a moving caption from setting the fade clock.
+    private fun tileMiddle(v:DoubleArray,n:Int):Double {
+        java.util.Arrays.sort(v,0,n)
+        return (v[(n-1)/2]+v[n/2])/2
+    }
+    private fun observedFades(f:List<StackPictureFrame>,deadline:Long):List<Ramp> {
+        val dt=measuredStep(f) ?: return emptyList()
+        val px=f.map { fadePixels.getValue(it) }
+        val side=STACK_PICTURE_GRID
+        check(side==16)
+        val tiles=DoubleArray(16)
+        fun index(tile:Int,k:Int)=((tile/4)*4+k/4)*side+(tile%4)*4+k%4
+        fun pixel(p:ByteArray,i:Int)=p[i].toInt() and 255
+        fun stable(a:ByteArray,b:ByteArray):Boolean {
+            for (t in tiles.indices) {
+                var delta=0
+                for (k in 0 until 16) { val j=index(t,k); delta+=kotlin.math.abs(pixel(b,j)-pixel(a,j)) }
+                tiles[t]=delta/16.0
+            }
+            return tileMiddle(tiles,16)<=3.0
+        }
+        fun ramp(l:Int,r:Int):Ramp? {
+            if (l<0 || r>f.lastIndex || f[r].timeUs-f[l].timeUs !in 120_000L..850_000L ||
+                clueDot(f[l],f[r])>.55 || (l+1..r).any { f[it].timeUs-f[it-1].timeUs !in dt/2..dt*3/2 }) return null
+            val a=px[l];val b=px[r]
+            val norms=IntArray(16)
+            val delta=IntArray(side*side) { j->pixel(b,j)-pixel(a,j) }
+            for (t in norms.indices) for (k in 0 until 16) { val d=delta[index(t,k)];norms[t]+=d*d }
+            if (norms.count { it>=1600 }<8) return null
+            val levels=(l..r).map { i->
+                var n=0
+                for (t in norms.indices) if (norms[t]>=1600) {
+                    var projection=0
+                    for (k in 0 until 16) { val j=index(t,k);projection+=(pixel(px[i],j)-pixel(a,j))*delta[j] }
+                    tiles[n++]=projection.toDouble()/norms[t]
+                }
+                tileMiddle(tiles,n)
+            }
+            if (levels.count { it in .06.. .94 }<3 || levels.zipWithNext().any { (x,y)->y-x !in -.025.. .53 })
+                return null
+            val times=DoubleArray(3)
+            for (k in times.indices) {
+                val v=(k+1)*.25
+                val i=(1 until levels.size).singleOrNull { levels[it-1]<v && levels[it]>=v } ?: return null
+                val t=f[l+i-1].timeUs
+                times[k]=t+(f[l+i].timeUs-t)*(v-levels[i-1])/(levels[i]-levels[i-1])
+            }
+            return Ramp(f[l],f[r],times)
+        }
+        val result=ArrayList<Ramp>()
+        var last=-1
+        for (i in 1 until f.size) {
+            if (i%32==0) checkDeadline(deadline)
+            if (f[i].timeUs-f[i-1].timeUs !in dt/2..dt*3/2) { last=-1;continue }
+            if (!stable(px[i-1],px[i])) continue
+            if (last>=1 && i-last>=4) ramp(last-1,i)?.let(result::add)
+            last=i
+        }
+        return result
+    }
+    private data class FadeProof(val fit:SoftFit,val interval:CutEstimate?=null)
+    private fun sharedFadeProof(a:List<Ramp>,b:List<Ramp>,plan:List<StackPictureWindow>,
+                                hard:CutEstimate,deadline:Long):FadeProof {
+        val counts=IntArray(plan.size)
+        fun refuse(reason:String)=FadeProof(SoftFit(null,reason,counts))
+        val low=hard.low ?: return refuse("fade-no-cut-bound")
+        val high=hard.high ?: return refuse("fade-no-cut-bound")
+        if (hard.status!="bounded" || hard.counts.size!=plan.size || hard.counts.any { it<6 }) return refuse("fade-no-cut-bound")
+        val medians=List(plan.size) { mutableListOf<Double>() }
+        val phases=ArrayList<Double>()
+        val used=HashSet<Long>()
+        for (p in a) {
+            checkDeadline(deadline)
+            val region=plan.indexOfFirst { p.old.timeUs>=it.startUs && p.new.timeUs<it.endUs }
+            if (region<0) continue
+            val possible=b.filter { q->kotlin.math.abs(q.times[1]-p.times[1])<=quick.maxShiftUs &&
+                clueDot(p.old,q.old)>=.94 && clueDot(p.new,q.new)>=.94 }
+            if (possible.isEmpty()) continue
+            if (possible.size!=1 || !used.add(possible.single().old.timeUs)) return refuse("fade-ambiguous")
+            val q=possible.single()
+            val s=p.times.indices.map { k->q.times[k]-p.times[k] }
+            if (s.max()-s.min()>8_000) return refuse("fade-shape-conflict")
+            val v=pictureMedian(s)
+            if (v<=low || v>=high) return refuse("fade-cut-conflict")
+            medians[region].add(v);phases.addAll(s);counts[region]++
+        }
+        // Six cut pairs in EACH region are already mandatory. Now add independent fading events:
+        // at least one for estimating and one disjoint event for checking in each region.
+        if (counts.any { it<2 }) return refuse("fade-insufficient")
+        val estimate=pictureMedian(medians.map { events->pictureMedian(events.filterIndexed { i,_->i%2==0 }) })
+        val hold=medians.maxOf { events->events.filterIndexed { i,_->i%2==1 }.maxOf { kotlin.math.abs(it-estimate) } }
+        val spread=phases.maxOf { kotlin.math.abs(it-estimate) }
+        if (hold>6_000 || spread>6_000) return refuse("fade-inconsistent")
+        // Empirical tolerance, not a guarantee about unseen video. Include every observed
+        // phase deviation plus 1 ms for sampling/quantization, then require one frame choice.
+        val radius=kotlin.math.ceil(spread).toLong()+1_000L
+        val center=estimate.roundToLong()
+        val lo=maxOf(low,center-radius);val hi=minOf(high,center+radius)
+        if (center !in (lo+1) until hi) return refuse("fade-cut-conflict")
+        return FadeProof(SoftFit(center,"cut-and-fade",counts,hold.roundToLong()),CutEstimate(center,"bounded",counts,lo,hi))
+    }
+
+    @Test fun sharedFadeTimingAndVetoChallenges() {
+        val limit=System.nanoTime()+15_000_000_000L
+        val rnd=java.util.Random(18721)
+        fun image()=IntArray(256) { 35+rnd.nextInt(185) }
+        val old=image();val new=image()
+        fun sequence(fps:Int,delay:Long,overlay:Boolean):List<StackPictureFrame> = (0 until 2*fps).map { i->
+            val t=i*1_000_000L/fps
+            val p=((t-delay-310_000)/240_000.0).coerceIn(0.0,1.0)
+            val gray=FloatArray(256) { j->
+                val v=(old[j]+p*(new[j]-old[j])).roundToLong().toInt()
+                (if (overlay && j/16 in 5..6 && j%16 in 3..8) (v+(if (i%3==0) 50 else 210))/2 else v).toFloat()
+            }
+            requireNotNull(stackPictureFrame(t,gray)).also { f->fadePixels[f]=ByteArray(gray.size) { gray[it].toInt().toByte() } }
+        }
+        val reference=observedFades(sequence(24,0,false),limit).single()
+        val target=observedFades(sequence(30,13_000,true),limit).single()
+        check(target.times.indices.all { kotlin.math.abs(target.times[it]-reference.times[it]-13_000)<3_000 })
+        fun edge(t:Long):StackPictureFrame {
+            val p=image()
+            return requireNotNull(stackPictureFrame(t,FloatArray(256) { p[it].toFloat() }))
+        }
+        val plan=(0..2).map { StackPictureWindow(it*10_000_000L,it*10_000_000L+6_000_000) }
+        val lead=plan.flatMap { w->(0..2).map { i->
+            val t=w.startUs+500_000+i*900_000L
+            Ramp(edge(t),edge(t+250_000),doubleArrayOf(t+62_500.0,t+125_000.0,t+187_500.0))
+        } }
+        val companion=lead.map { p->Ramp(p.old.copy(timeUs=p.old.timeUs+13_000),p.new.copy(timeUs=p.new.timeUs+13_000),
+            DoubleArray(3) { i->p.times[i]+13_000 }) }
+        val hard=CutEstimate(15_000,"bounded",intArrayOf(7,8,7),3_000L,26_000L)
+        fun checkCase(b:List<Ramp>,bound:CutEstimate=hard)=sharedFadeProof(lead,b,plan,bound,limit)
+        check(checkCase(companion).fit.us==13_000L)
+        val sameMiddle=companion.map { p->p.copy(times=doubleArrayOf(p.times[0]-12_000,p.times[1],p.times[2]+12_000)) }
+        check(checkCase(sameMiddle).fit.reason=="fade-shape-conflict")
+        check(checkCase(companion+companion.first()).fit.reason=="fade-ambiguous")
+        check(checkCase(companion.filterIndexed { i,_->i!=1 && i!=2 }).fit.reason=="fade-insufficient")
+        check(checkCase(companion,hard.copy(counts=intArrayOf(5,8,7))).fit.reason=="fade-no-cut-bound")
+        val drifting=companion.mapIndexed { i,p-> if (i in 3..5) p.copy(times=DoubleArray(3) { p.times[it]+9_000 }) else p }
+        check(checkCase(drifting).fit.reason=="fade-inconsistent")
+        println("CUT_FADE_CHALLENGE rawMixedCadence=true shapeVeto=true duplicateVeto=true missingRegionVeto=true insufficientCutsVeto=true driftVeto=true")
+    }
+GA_DIRECT_AVC_CLUE_CUT_FADE_END */
 
 /* GA_DIRECT_AVC_CLUE_EXTEND_BEGIN
     private class CluePictureCache(
@@ -4359,7 +4566,7 @@ GA_DIRECT_AVC_CLUE_END */
     private data class AdaptiveClueResult(val shift:Long?, val reason:String, val steps:String)
 
     private fun extendWeakClue(refCache:CluePictureCache, companion:CluePictureCache,
-                               choice:PictureClue, guess:Long, duration:Long, deadline:Long):AdaptiveClueResult {
+                               choice:PictureClue, guess:Long, duration:Long, deadline:Long, cutFade:Boolean=false):AdaptiveClueResult {
         val plan=choice.windows.toMutableList()
         val steps=mutableListOf<String>()
         val clock={ checkDeadline(deadline) }
@@ -4375,8 +4582,28 @@ GA_DIRECT_AVC_CLUE_END */
             val other=companion.get(targets)
             val coarse=prepareStackPictureReference(ref,clock)?.let { estimateStackPictureOffset(it,other,quick,clock) }?.offsetUs?.roundToLong()
             val hard=cutBounds(ref,other,plan,coarse,deadline)
-            val fit=softFit(ref,other,plan,coarse,hard,deadline)
-            val uncertain=hard.status=="bounded" && !clueFrameCertain(ref,other,plan,hard)
+            var fit=softFit(ref,other,plan,coarse,hard,deadline)
+            var evidence=hard
+            var uncertain=hard.status=="bounded" && !clueFrameCertain(ref,other,plan,hard)
+            var veto=false
+            var proofNote="-"
+            var needFades:IntArray?=null
+            if (cutFade && hard.status=="original-cadence" && coarse!=null) {
+                fastCutFit(ref,other,plan,coarse,deadline)?.let { fit=it;proofNote="fast."+it.counts.joinToString(".") }
+            } else if (cutFade && uncertain) {
+                val proof=sharedFadeProof(observedFades(ref,deadline),observedFades(other,deadline),plan,hard,deadline)
+                val span=proof.interval
+                proofNote=proof.fit.reason+"."+proof.fit.counts.joinToString(".")+"."+proof.fit.holdError
+                when {
+                    span!=null -> {
+                        evidence=span
+                        uncertain=!clueFrameCertain(ref,other,plan,span)
+                        if (!uncertain) fit=proof.fit
+                    }
+                    proof.fit.reason=="fade-insufficient" -> needFades=proof.fit.counts
+                    else -> { veto=true;fit=proof.fit }
+                }
+            }
             val short=when {
                 hard.status=="unsupported" && hard.counts.any { it>0 } -> hard.counts
                 fit.reason=="soft-unsupported" && fit.counts.any { it>0 } -> fit.counts
@@ -4385,11 +4612,14 @@ GA_DIRECT_AVC_CLUE_END */
             val lengths=plan.map { (it.endUs-it.startUs)/1_000_000L }
             val counts=if (short!=null) short else if (hard.status=="unsupported") fit.counts else hard.counts
             steps.add(lengths.joinToString(".")+":"+counts.joinToString(".")+":"+fit.reason+":"+
-                    (fit.us?.toString() ?: "_")+":"+(hard.low?.toString() ?: "_")+":"+(hard.high?.toString() ?: "_")+
-                    ":"+(if (uncertain) "multi" else if (hard.status=="bounded") "one" else "_"))
+                    (fit.us?.toString() ?: "_")+":"+(evidence.low?.toString() ?: "_")+":"+(evidence.high?.toString() ?: "_")+
+                    ":"+(if (uncertain) "multi" else if (hard.status=="bounded") "one" else "_")+":"+proofNote)
             val eligible=plan.indices.filter { lengths[it]<10L }
+            val lacking=needFades?.let { n->eligible.filter { n[it]<2 }.minByOrNull { n[it] } }
             val weak=when {
+                veto -> null
                 short!=null -> eligible.filter { short[it]<6 }.minWithOrNull(compareBy<Int> { short[it] }.thenBy { lengths[it] })
+                lacking!=null -> lacking
                 uncertain -> {
                     // A region whose own interval already fixes the displayed frame is not weak.
                     eligible.mapNotNull { i ->
@@ -4404,7 +4634,7 @@ GA_DIRECT_AVC_CLUE_END */
             }
             if (weak==null) {
                 return AdaptiveClueResult(if (uncertain) null else fit.us,
-                    if (uncertain) "hard-frame-ambiguous" else fit.reason,steps.joinToString("/"))
+                    if (uncertain && !veto) "hard-frame-ambiguous" else fit.reason,steps.joinToString("/"))
             }
             val length=(lengths[weak]+2L)*1_000_000L
             val mid=(choice.windows[weak].startUs+choice.windows[weak].endUs)/2
@@ -4417,27 +4647,37 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
 /* GA_DIRECT_AVC_CLUE_HOST_BEGIN
     @Test fun shortPictureClueProbe() {
         val arm=requireNotNull(System.getenv("GA_CLUE_ARM"))
-        check(arm in listOf("baseline","clue","adaptive"))
+        check(arm in listOf("baseline","clue","adaptive","cutfade","reuse"))
+        keepFadePixels=arm=="cutfade" || arm=="reuse"
+        val proofMode=System.getenv("GA_READER_PROOF")
+        val prove=proofMode=="exact" || proofMode=="mutate-pts"
         val group=requireNotNull(System.getenv("GA_CLUE_SET"))
         val groups=when(group) {
             "six" -> listOf("3")
             "first" -> listOf("3","0","1","2","clean","edit","wide")
             "mixed" -> listOf("0")
             "mainControls" -> listOf("3","1","2","clean","edit","wide")
+            "cutMain" -> listOf("3","1","2","edit","wide")
+            "cleanOnly" -> listOf("clean")
             "warm" -> listOf("3","3")
             else -> error("Unknown generated fixture group")
         }
         for (g in groups) {
-            val paths=when(g) {
+            fadePixels.clear()
+            val originalPaths=when(g) {
                 "clean" -> listOf("reference","shift-500ms","shift-250ms","unrelated","shift-1000ms","shift-1500ms").map { "hd/$it.mp4" }
                 "edit" -> listOf("hd/reference.mp4","hd/edited-offsets.mp4")
                 "wide" -> listOf("small/reference.mp4","small/shift-27s.mp4")
                 else -> (0 until if(g=="0" || g=="3") 6 else 2).map { "hd/editmix-$g-$it.mp4" }
             }
+            val paths=if (System.getenv("GA_CLUE_BLIND_REPLAY")=="on") originalPaths.mapIndexed { i, path ->
+                "${path.substringBefore('/')}/p73-blind/$g-$i.mp4"
+            } else originalPaths
             val duration=if(g=="wide") 36_000_000L else 72_000_000L
             val outputFrames=java.util.concurrent.atomic.AtomicInteger()
-            val load=if (g=="3") ProcessBuilder("ffmpeg","-v","error","-nostdin","-stats_period","0.1",
-                "-progress","pipe:1","-re","-stream_loop","-1","-threads","1","-i",root.resolve(paths.first()).toString(),
+            val pairedLoad=g=="3" || (System.getenv("GA_CLUE_CUT_FADE")=="on" && g in listOf("0","clean"))
+            val load=if (pairedLoad) ProcessBuilder("ffmpeg","-v","error","-nostdin","-stats_period","0.1",
+                "-progress","pipe:1","-re","-stream_loop","-1","-threads","1","-i",root.resolve("hd/editmix-3-0.mp4").toString(),
                 "-map","0:v:0","-an","-f","null","-").redirectError(ProcessBuilder.Redirect.INHERIT).start() else null
             try {
             if (load!=null) {
@@ -4454,18 +4694,37 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
             val deadline=begin+45_000_000_000L
             val clock={ checkDeadline(deadline) }
             val all=ArrayList<Read>()
+            val pool=if (arm=="reuse") ActiveReaders(paths.first(),root,deadline) else null
+            try {
+            val receipts=sortedMapOf<Int,MessageDigest>()
             fun acquire(path:String,plan:List<StackPictureWindow>):List<StackPictureFrame> {
-                val r=read(path,plan,deadline); all.add(r); return r.frames
+                decodedEvidence=if (prove) MessageDigest.getInstance("SHA-256") else null
+                perturbNextObservedPts=proofMode=="mutate-pts"
+                val r=pool?.fetch(path,plan) ?: read(path,plan,deadline)
+                all.add(r)
+                if (prove) {
+                    val slot=paths.indexOf(path)
+                    check(slot>=0)
+                    val hash=receipts.getOrPut(slot) { MessageDigest.getInstance("SHA-256") }
+                    // RawHash covers every native luma sample + PTS. D includes preroll; selectedHash covers the scorer input.
+                    val line=listOf(plan,r.packets,r.output,r.raw,r.frames.size,r.packetHash,
+                        hex(requireNotNull(decodedEvidence)),r.rawHash,selectedHash(plan,r.frames)).joinToString("|")+"\n"
+                    hash.update(line.toByteArray(Charsets.UTF_8))
+                    decodedEvidence=null
+                }
+                return r.frames
             }
             val original=stackPictureWindows(duration,quick)
             val ref=acquire(paths.first(),original)
-            val choice=if (arm!="baseline") choosePictureClue(ref,original,clock,sixSeconds=arm=="adaptive") else null
+            val choice=if (arm!="baseline") choosePictureClue(ref,original,clock,sixSeconds=arm=="adaptive" || keepFadePixels,
+                beforeAfter=keepFadePixels) else null
             val windows=choice?.windows ?: original
             val refUsed=ref.filter { f->windows.any { f.timeUs in it.startUs until it.endUs } }
             val anchors=prepareStackPictureReference(refUsed,clock)
             val offsets=ArrayList<Long?>()
             val reasons=ArrayList<String>()
             val trials=ArrayList<String>()
+            val rivals=ArrayList<String>()
             val refCache=CluePictureCache({ w->acquire(paths.first(),w) },original,ref)
             for (path in paths.drop(1)) {
                 val other:List<StackPictureFrame>
@@ -4475,12 +4734,13 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
                     if (choice==null || anchors==null) { offsets.add(null); reasons.add("weak-reference"); continue }
                     val anchor=windows[choice.lead]
                     val near=acquire(path,stackPictureCompanionWindows(listOf(anchor),duration,quick))
-                    val guess=findPictureClue(refUsed,anchor,near,quick.maxShiftUs,clock)
+                    val rememberRival:((String)->Unit)?=if(keepFadePixels) { proof -> rivals.add("${offsets.size+1}=$proof"); Unit } else null
+                    val guess=findPictureClue(refUsed,anchor,near,quick.maxShiftUs,clock,rememberRival)
                     if (guess==null) { offsets.add(null); reasons.add("weak-or-repeated-clue"); continue }
-                    if (arm=="adaptive") {
+                    if (arm=="adaptive" || keepFadePixels) {
                         val nearPlan=stackPictureCompanionWindows(listOf(anchor),duration,quick)
                         val cache=CluePictureCache({ w->acquire(path,w) },nearPlan,near)
-                        val result=extendWeakClue(refCache,cache,choice,guess,duration,deadline)
+                        val result=extendWeakClue(refCache,cache,choice,guess,duration,deadline,keepFadePixels)
                         trials.add("${offsets.size+1}=${result.steps}")
                         offsets.add(result.shift); reasons.add(result.reason); continue
                     }
@@ -4494,6 +4754,7 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
                 val fit=softFit(refUsed,other,windows,coarse,hard,deadline)
                 offsets.add(fit.us); reasons.add(fit.reason)
             }
+            pool?.close()
             clock()
             val elapsed=System.nanoTime()-begin
             val loadLast=outputFrames.get()
@@ -4503,10 +4764,84 @@ GA_DIRECT_AVC_CLUE_EXTEND_END */
                 "windows=${windows.joinToString(",") { "${it.startUs}:${it.endUs}" }} reads=${all.size} " +
                 "packets=${all.sumOf { it.packets }} decoded=${all.sumOf { it.output }} scored=${all.sumOf { it.frames.size }} " +
                 "seekNs=${all.sumOf { it.seekNs }} decodeNs=${all.sumOf { it.decodeNs }} gridNs=${all.sumOf { it.lumaNs }} " +
-                "outsideReadNs=${elapsed-all.sumOf { it.nativeNs+it.sampleNs }} trials=${trials.joinToString(";").ifEmpty { "-" }}")
+                "outsideReadNs=${elapsed-all.sumOf { it.nativeNs+it.sampleNs }} trials=${trials.joinToString(";").ifEmpty { "-" }} "+
+                "rivals=${rivals.joinToString(";").ifEmpty { "-" }} opens=${pool?.opened ?: all.size} " +
+                "maxActive=${pool?.peak ?: 1} evidence=${receipts.entries.joinToString(";") { "${it.key}=${hex(it.value)}" }.ifEmpty { "-" }}")
+            } finally { pool?.close(); decodedEvidence=null }
             } finally {
                 if (load!=null) { load.destroy(); if (!load.waitFor(2,TimeUnit.SECONDS)) load.destroyForcibly().waitFor() }
             }
         }
     }
 GA_DIRECT_AVC_CLUE_HOST_END */
+
+/* GA_DIRECT_AVC_READER_POOL_BEGIN
+    private var decodedEvidence: MessageDigest? = null
+    private var perturbNextObservedPts=false
+
+    // One leader and one companion, in series. A cold trial owns all handles it opens.
+    private inner class ActiveReaders(val leader:String, val home:Path, val deadline:Long) : AutoCloseable {
+        private val sessions=LinkedHashMap<String,Session>()
+        private val watchdog=java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+            Thread(r,"synthetic-reader-deadline").apply { isDaemon=true }
+        }.apply { removeOnCancelPolicy=true }
+        var opened=0
+            private set
+        var peak=0
+            private set
+        private var closed=false
+
+        inner class Session(name:String) : AutoCloseable {
+            val out=Files.createTempFile(home,"session-", ".frames")
+            val process=try {
+                val hd=name.startsWith("hd/")
+                ProcessBuilder(home.resolve("direct-avc-reader").toString(),home.resolve(name).toString(),
+                    if (hd) "1920" else "320",if (hd) "1080" else "192",out.toString())
+                    .redirectError(ProcessBuilder.Redirect.INHERIT).start()
+            } catch (e:java.io.IOException) { Files.deleteIfExists(out); throw e }
+            private val alarm=watchdog.schedule({ process.destroyForcibly(); Unit },
+                (deadline-System.nanoTime()).coerceAtLeast(0L),TimeUnit.NANOSECONDS)
+            private val commands=process.outputStream.bufferedWriter(Charsets.US_ASCII)
+            fun request(plan:List<StackPictureWindow>) {
+                require(plan.size in 1..4)
+                commands.write(plan.joinToString(" ",prefix="${plan.size} ",postfix="\n") { "${it.startUs} ${it.endUs}" })
+                commands.flush()
+                check(process.inputStream.read()=='K'.code) { "Reusable native reader refused a window" }
+            }
+            override fun close() {
+                try {
+                    commands.close()
+                    check(process.waitFor((deadline-System.nanoTime()).coerceAtLeast(0L),TimeUnit.NANOSECONDS)
+                        && process.exitValue()==0) { "Native reader did not close inside its scan" }
+                } finally {
+                    alarm.cancel(false)
+                    if (process.isAlive) process.destroyForcibly()
+                    process.inputStream.close()
+                    Files.deleteIfExists(out)
+                }
+            }
+        }
+        fun fetch(name:String,plan:List<StackPictureWindow>):Read {
+            check(!closed); checkDeadline(deadline)
+            val start=System.nanoTime()
+            val session=sessions[name] ?: run {
+                if (name!=leader) sessions.keys.firstOrNull { it!=leader }?.let { old ->
+                    sessions.remove(old)!!.close()
+                }
+                Session(name).also { sessions[name]=it; opened++; peak=maxOf(peak,sessions.size); check(peak<=2) }
+            }
+            session.request(plan)
+            val nativeNs=System.nanoTime()-start
+            return DataInputStream(Files.newInputStream(session.out).buffered()).use {
+                parse(it,plan,deadline).copy(nativeNs=nativeNs)
+            }
+        }
+        override fun close() {
+            if (closed) return
+            closed=true
+            val remaining=sessions.values.toList()
+            try { remaining.firstOrNull()?.close() }
+            finally { try { remaining.getOrNull(1)?.close() } finally { watchdog.shutdownNow() } }
+        }
+    }
+GA_DIRECT_AVC_READER_POOL_END */

@@ -20,8 +20,28 @@ test_apk="$android_project/app/build/outputs/apk/androidTest/debug/app-debug-and
 component='com.local.listentomusic.test/androidx.test.runner.AndroidJUnitRunner'
 probe='com.local.listentomusic.playback.CloudPictureProbeTest'
 mode="${GA_PROBE_MODE:-smoke}"
+if [[ $mode == direct-avc-tail-proof ]]; then
+  qa_sha=$(git -C "$source_root" rev-parse HEAD)
+  [[ $qa_sha == "${GA_PROBE_SOURCE:?}" ]]
+  free_kib=$(df -Pk "${RUNNER_TEMP:?}" | awk 'NR == 2 { print $4 }')
+  ram_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  printf 'TAIL_PREFLIGHT host=%s ramKiB=%s diskKiB=%s expectedScratchMiB<300\n' "$RUNNER_ENVIRONMENT" "$ram_kib" "$free_kib"
+  (( free_kib >= 1024*1024 && ram_kib >= 1024*1024 ))
+  if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null || ! pkg-config --exists libavformat libavcodec libavutil; then
+    sudo apt-get update -qq
+    sudo apt-get install -y --no-install-recommends ffmpeg pkg-config libavformat-dev libavcodec-dev libavutil-dev
+  fi
+  python3 -B "$kit/reader_tail_proof.py"
+  exit 0
+fi
 clue_check=false
 export GA_CLUE_EXTENSION=off
+export GA_CLUE_CUT_FADE=off
+export GA_CLUE_REUSE=off
+export GA_PREROLL_TRACE=off
+if [[ $mode == direct-avc-preroll-overlap ]]; then export GA_PREROLL_TRACE=on; mode=direct-avc-reader-reuse; fi
+if [[ $mode == direct-avc-reader-reuse ]]; then export GA_CLUE_REUSE=on; mode=direct-avc-cut-fade; fi
+if [[ $mode == direct-avc-cut-fade ]]; then export GA_CLUE_CUT_FADE=on; mode=direct-avc-weak-sections; fi
 if [[ $mode == direct-avc-weak-sections ]]; then export GA_CLUE_EXTENSION=on; fi
 if [[ $mode == direct-avc-distinctive-clip || $mode == direct-avc-weak-sections ]]; then
   clue_check=true
@@ -198,6 +218,10 @@ if [[ $mode == direct-avc-host || $mode == direct-avc-cadence || $mode == direct
     av_cflags+=(-DGA_DIRECT_AVC_LOW_CPU=1)
   fi
   cc -O3 -Wall -Wextra -Werror "${av_cflags[@]}" "$scratch/direct_avc.c" "${av_libs[@]}" -o "$scratch/direct-avc"
+  if [[ $GA_CLUE_REUSE == on ]]; then
+    cc -O3 -Wall -Wextra -Werror "${av_cflags[@]}" "$scratch/direct_avc_reader.c" "${av_libs[@]}" -o "$scratch/direct-avc-reader"
+    sha256sum "$scratch/direct_avc_reader.c" "$scratch/direct-avc-reader"
+  fi
   sha256sum "$scratch/direct_avc.c" "$scratch/direct-avc" "$scratch/hd/"*.mp4
   pkg-config --modversion libavcodec
   native_test='greater-art/app/src/test/java/com/local/listentomusic/playback/CloudDirectAvcTest.kt'
