@@ -116,7 +116,7 @@ private class Window(val seconds: IntRange) {
         next = end
     }
 
-    fun verify(reference: ShortArray) {
+    fun verify(reference: ShortArray, route: String) {
         check(error == null) { error.orEmpty() }
         check(next == left.size) { "Insufficient PCM: $next/${left.size}" }
         val peaks = ArrayList<Int>()
@@ -137,9 +137,53 @@ private class Window(val seconds: IntRange) {
             residual += diff * diff
         }
         val worst = assess(peaks, seconds)
-        Log.i(TAG, "seconds=$seconds markers=${peaks.size} worstFrames=$worst errorPower=${residual / energy}")
+        Log.i(TAG, "route=$route seconds=$seconds markers=${peaks.size} worstFrames=$worst errorPower=${residual / energy}")
         check(energy > 0 && residual < .01 * energy) { "Backing differs from independent reference" }
     }
+}
+
+// Diagnostic for identical numerical signals ONLY. Treat silence, competing
+// delays or any disagreement as no result. Never use sentinel positions to fit.
+private fun sameSignalLag(a: FloatArray, b: FloatArray): Int? {
+    if (a.size != b.size || a.size < RATE / 10) return null
+    val margin = RATE / 1000
+    var found: Int? = null
+    for (lag in (1 - margin) until margin) {
+        var energy = 0.0
+        var difference = 0.0
+        for (i in margin until a.size - margin) {
+            val x = a[i].toDouble()
+            val d = x - b[i + lag]
+            energy += x * x
+            difference += d * d
+        }
+        if (energy > 1e-6 && difference < .001 * energy) {
+            if (found != null) return null
+            found = lag
+        }
+    }
+    return found
+}
+
+private suspend fun matchedConstant(context: Context, primary: MediaFile, companion: MediaFile,
+    fit: StackAlignment): StackAlignment {
+    require(fit.confident)
+    suspend fun backing(file: MediaFile, ms: Long): FloatArray {
+        val data = decodeStackPcmWindow(file, ms, 250L, null, context)
+        check(data.stereo && data.sampleRate == RATE)
+        // Native L = mid + side; R is private to the delivery scorer.
+        return FloatArray(data.mono.size) { data.mono[it] + data.side[it] }
+    }
+    suspend fun lag(time: Long) = sameSignalLag(backing(primary, time), backing(companion, time + fit.offsetMs))
+    val candidate = checkNotNull(lag(6000L))
+    check(lag(12000L) == candidate && lag(26000L) == candidate)
+    // Two withheld passages. Neither they nor the three discovery windows
+    // overlap the sections used to score the audio submitted to the sink.
+    check(lag(9000L) == candidate && lag(17000L) == candidate)
+    val offset = fit.offsetMs * 1000.0 + candidate * 1e6 / RATE
+    check(abs(offset - fit.offsetUs) < 1000.0)
+    check(abs(offset - fit.offsetUs - (fit.timeScale - 1.0) * SECONDS * 1e6) < 1000.0)
+    return fit.copy(timeScale = 1.0, offsetUs = offset)
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -196,6 +240,15 @@ class CloudStackSoundTest {
             events.mapIndexed { i, f -> if (i == 7) f - 4800 else f },
             events.take(6) + events.take(6) + events.drop(12))
         for (case in wrong) check(runCatching { assess(case, span) }.exceptionOrNull() is IllegalStateException)
+        val rng = Random(661)
+        val a = FloatArray(6000) { rng.nextFloat() - .5f }
+        fun delayed(n: Int) = FloatArray(a.size) { a.getOrElse(it - n) { 0f } }
+        check(sameSignalLag(a, delayed(19)) == 19 && sameSignalLag(a, delayed(-12)) == -12)
+        check(sameSignalLag(a, delayed(48)) == null)
+        check(sameSignalLag(a, FloatArray(a.size) { rng.nextFloat() - .5f }) == null)
+        for (invalid in listOf(FloatArray(6000), FloatArray(6000) { (it % 8) / 8f })) {
+            check(sameSignalLag(invalid, invalid) == null)
+        }
         Log.i(TAG, "CHECKS_REJECTED missing extra exact_1ms split_100ms repeated")
     }
 
@@ -217,9 +270,35 @@ class CloudStackSoundTest {
                 file.path to fit
             }.toMap()
             Log.i(TAG, "alignmentMs=${SystemClock.elapsedRealtime() - start}")
-            val windows = listOf(Window(1..4), Window(20..23))
-            exercise(files, fits, windows)
-            for (window in windows) window.verify(reference)
+            val failures = mutableListOf<String>()
+            fun score(route: String, maps: Map<String, StackAlignment>) {
+                val windows = listOf(Window(1..4), Window(20..23))
+                exercise(files, maps, windows)
+                Log.i(TAG, "route=$route underruns=0")
+                for (window in windows) {
+                    try {
+                        window.verify(reference, route)
+                    } catch (failure: IllegalStateException) {
+                        // Preserve every failure, including the normal path. Evaluate
+                        // the second window even when the first window fails.
+                        val problem = "$route ${window.seconds}: ${failure.message}"
+                        Log.e(TAG, problem)
+                        failures += problem
+                    }
+                }
+            }
+            score("automatic", fits)
+            val known = files.indices.drop(1).associate { i ->
+                files[i].path to StackAlignment(fixtureMs[i].toLong(), 1.0, true)
+            }
+            score("known-control", known)
+            val measured = runBlocking {
+                files.drop(1).associate { file ->
+                    file.path to matchedConstant(context, files.first(), file, fits.getValue(file.path))
+                }
+            }
+            score("independent", measured)
+            check(failures.isEmpty()) { failures.joinToString("; ") }
             Log.i(TAG, "SINK_PASS count=6 start+sustained+seek underruns=0")
         } finally {
             for (uri in created) context.contentResolver.delete(uri, null, null)
