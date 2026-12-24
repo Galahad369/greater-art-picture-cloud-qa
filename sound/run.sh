@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# No local fallback, credentials, user fixtures or artifact uploads.
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == Linux ]] || exit 2
+kit=$(cd "$(dirname "$0")" && pwd)
+root="${GITHUB_WORKSPACE:?}/greater-art-source"
+[[ $(git -C "$root" rev-parse HEAD) == "${GA_PROBE_SOURCE:?}" ]]
+[[ $(git -C "$kit" rev-parse HEAD) == "${GITHUB_SHA:?}" ]]
+cd "$root/greater-art"
+printf 'APP_SHA=%s QA_SHA=%s JAVA=%s\n' "$GA_PROBE_SOURCE" "$GITHUB_SHA" "$(java -version 2>&1 | head -1)"
+grep -E '^\s*version(Name|Code) =' app/build.gradle.kts
+df -h .
+[[ $(df -Pk . | awk 'END {print $4}') -ge 8388608 ]]
+test -c /dev/kvm
+if [[ ! -w /dev/kvm ]]; then
+  sudo chgrp "$(id -gn)" /dev/kvm
+  sudo chmod g+rw /dev/kvm
+fi
+sdk="${ANDROID_HOME:?}"
+manager="$sdk/cmdline-tools/latest/bin"
+image='system-images;android-36;google_apis;x86_64'
+avd=ga_stack_cloud_36
+dest=app/src/androidTest/java/com/local/listentomusic/playback/CloudStackSoundTest.kt
+test ! -e "$dest"
+cp "$kit/CloudStackSoundTest.kt" "$dest"
+tests=(StackAlignmentTest StackInstrumentTest StackLiveMixTest StackLiveTimingTest StackPcmWaitTest PcmWindowMixerTest StackSidePcmTest)
+filters=()
+for name in "${tests[@]}"; do filters+=(--tests "com.local.listentomusic.playback.$name"); done
+bash gradlew --no-daemon --max-workers=3 -PstackLiveOutput=true :app:testDebugUnitTest "${filters[@]}" \
+  :app:assembleDebug :app:assembleDebugAndroidTest
+python3 - "${tests[@]}" <<'PY'
+from pathlib import Path
+from xml.etree import ElementTree
+import sys
+for name in sys.argv[1:]:
+    path = Path("app/build/test-results/testDebugUnitTest") / f"TEST-com.local.listentomusic.playback.{name}.xml"
+    suite = ElementTree.parse(path).getroot()
+    cases = suite.findall("testcase")
+    if not cases or any(c.find(tag) is not None for c in cases for tag in ("error", "failure", "skipped")):
+        raise SystemExit(f"Missing, skipped or failed test: {name}")
+    print(f"HOST {name} passed={len(cases)}")
+PY
+git diff --exit-code -- app/src/main
+[[ -x $sdk/emulator/emulator ]] || "$manager/sdkmanager" --install emulator
+"$sdk/emulator/emulator" -accel-check
+[[ -d $sdk/system-images/android-36/google_apis/x86_64 ]] || "$manager/sdkmanager" --install "$image"
+printf 'no\n' | "$manager/avdmanager" create avd --name "$avd" --package "$image"
+awk '/^MemAvailable:/ {print; exit ($2 < 5242880)}' /proc/meminfo
+work=$(mktemp -d)
+"$sdk/emulator/emulator" -avd "$avd" -port 5554 -accel on -cores 3 -memory 4096 -gpu software \
+  -no-audio -no-window -no-snapshot -no-boot-anim -camera-back none -camera-front none >"$work/boot" 2>&1 &
+emu=$!
+finish() {
+  if [[ $? != 0 ]]; then tail -25 "$work/boot"; fi
+  kill "$emu" 2>/dev/null || true
+  wait "$emu" || true
+}
+trap finish EXIT
+device() { "$sdk/platform-tools/adb" -s emulator-5554 "$@"; }
+deadline=$((SECONDS + 300))
+until [[ $(device shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
+  kill -0 "$emu"
+  ((SECONDS < deadline)) || exit 4
+  sleep 2
+done
+[[ $(device emu avd name | head -1 | tr -d '\r') == "$avd" ]]
+[[ $(device shell getprop ro.build.version.sdk | tr -d '\r') == 36 ]]
+device shell wm dismiss-keyguard
+pkg=com.local.listentomusic
+install_checked() {
+  local file=$1 id=$2 installed expected actual
+  device install "$file"
+  installed=$(device shell pm path "$id" | tr -d '\r' | sed -n 's/^package://p')
+  [[ $installed == /data/app/*/base.apk && $installed != *$'\n'* ]]
+  expected=$(sha256sum "$file" | awk '{print $1}')
+  actual=$(device shell sha256sum "$installed" | awk '{print $1}')
+  [[ $actual == "$expected" ]]
+  echo "INSTALLED $id sha256=$actual"
+}
+install_checked app/build/outputs/apk/debug/app-debug.apk "$pkg"
+install_checked app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk "$pkg.test"
+# The app creates its own test rows via MediaStore; no permission changes or recorder.
+set +e
+timeout 300 "$sdk/platform-tools/adb" -s emulator-5554 shell am instrument -w -r \
+  -e class "$pkg.playback.CloudStackSoundTest" "$pkg.test/androidx.test.runner.AndroidJUnitRunner" \
+  | tr -d '\r' | tee "$work/result"
+status=$?
+set -e
+device logcat -d -s CloudStack:I GAStackLive:I StackAlignV8:D StackAlignV7:D AndroidRuntime:E >"$work/events"
+tail -65 "$work/events"
+[[ $status == 0 ]]
+grep -qx 'OK (2 tests)' "$work/result"
+grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
+grep -q 'CHECKS_REJECTED' "$work/events"
+grep -q 'opened lanes=6 ' "$work/events"
+grep -q 'SINK_PASS' "$work/events"
+echo "Public debug component diagnostic only. No microphone, speaker, release or private-song acceptance."

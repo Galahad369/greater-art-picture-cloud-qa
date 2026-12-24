@@ -1,13 +1,17 @@
-name: Greater Art synthetic picture check
+name: Greater Art synthetic checks
+run-name: Greater Art · ${{ github.event_name == 'push' && 'stack-sound' || inputs.mode }}
 
 on:
+  push:
+    branches: [qa/stack-sound]
   workflow_dispatch:
     inputs:
       mode:
-        description: Synthetic picture checks, complete Quick, Wider reuse, review, or live Stack flow
+        description: Synthetic picture checks or Stack sound alignment and playback
         type: choice
         options:
           - smoke
+          - stack-sound
           - workers
           - workers-hd
           - decoder-reference
@@ -63,8 +67,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      GA_PROBE_SOURCE: f04d3344a6ac2a9c3879474d47fa488313b0f863
-      GA_PROBE_MODE: ${{ inputs.mode }}
+      GA_PROBE_MODE: ${{ github.event_name == 'push' && 'stack-sound' || inputs.mode }}
+      # Public app snapshots only. Do not take arbitrary code, media, or APK URLs as inputs.
+      GA_PROBE_SOURCE: ${{ (github.event_name == 'push' || inputs.mode == 'stack-sound') && '09557e255a508796f9fd9c812783183eef67eaa5' || 'f04d3344a6ac2a9c3879474d47fa488313b0f863' }}
     steps:
       - name: Read the diagnostic kit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,5 +88,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Run the API 36 synthetic diagnostic
+      - name: Run the API 36 Stack sound diagnostic
+        if: env.GA_PROBE_MODE == 'stack-sound'
+        run: bash cloud-probe/sound/run.sh
+      - name: Run the API 36 synthetic picture diagnostic
+        if: env.GA_PROBE_MODE != 'stack-sound'
         run: bash cloud-probe/run-cloud-picture.sh
