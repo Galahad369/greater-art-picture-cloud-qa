@@ -20,9 +20,22 @@ sdk="${ANDROID_HOME:?}"
 manager="$sdk/cmdline-tools/latest/bin"
 image='system-images;android-36;google_apis;x86_64'
 avd=ga_stack_cloud_36
+work=$(mktemp -d)
+export ANDROID_AVD_HOME="$work/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+[[ -x $sdk/emulator/emulator ]] || "$manager/sdkmanager" --install emulator
+"$sdk/emulator/emulator" -accel-check
+[[ -f $sdk/system-images/android-36/google_apis/x86_64/package.xml ]] || "$manager/sdkmanager" --install "$image"
+printf 'no\n' | "$manager/avdmanager" create avd --name "$avd" --package "$image"
+test -s "$ANDROID_AVD_HOME/$avd.ini"
+"$sdk/emulator/emulator" -list-avds | tee "$work/devices"
+grep -Fx "$avd" "$work/devices"
 dest=app/src/androidTest/java/com/local/listentomusic/playback/CloudStackSoundTest.kt
 test ! -e "$dest"
 cp "$kit/CloudStackSoundTest.kt" "$dest"
+review=app/src/androidTest/java/com/local/listentomusic/ui/CloudReviewMotionTest.kt
+test ! -e "$review"
+cp "$kit/CloudReviewMotionTest.kt" "$review"
 tests=(StackAlignmentTest StackInstrumentTest StackLiveMixTest StackLiveTimingTest StackPcmWaitTest PcmWindowMixerTest StackSidePcmTest)
 filters=()
 for name in "${tests[@]}"; do filters+=(--tests "com.local.listentomusic.playback.$name"); done
@@ -41,12 +54,7 @@ for name in sys.argv[1:]:
     print(f"HOST {name} passed={len(cases)}")
 PY
 git diff --exit-code -- app/src/main
-[[ -x $sdk/emulator/emulator ]] || "$manager/sdkmanager" --install emulator
-"$sdk/emulator/emulator" -accel-check
-[[ -d $sdk/system-images/android-36/google_apis/x86_64 ]] || "$manager/sdkmanager" --install "$image"
-printf 'no\n' | "$manager/avdmanager" create avd --name "$avd" --package "$image"
 awk '/^MemAvailable:/ {print; exit ($2 < 5242880)}' /proc/meminfo
-work=$(mktemp -d)
 "$sdk/emulator/emulator" -avd "$avd" -port 5554 -accel on -cores 3 -memory 4096 -gpu software \
   -no-audio -no-window -no-snapshot -no-boot-anim -camera-back none -camera-front none >"$work/boot" 2>&1 &
 emu=$!
@@ -82,16 +90,17 @@ install_checked app/build/outputs/apk/androidTest/debug/app-debug-androidTest.ap
 # The app creates its own test rows via MediaStore; no permission changes or recorder.
 set +e
 timeout 300 "$sdk/platform-tools/adb" -s emulator-5554 shell am instrument -w -r \
-  -e class "$pkg.playback.CloudStackSoundTest" "$pkg.test/androidx.test.runner.AndroidJUnitRunner" \
+  -e class "$pkg.playback.CloudStackSoundTest,$pkg.ui.CloudReviewMotionTest" "$pkg.test/androidx.test.runner.AndroidJUnitRunner" \
   | tr -d '\r' | tee "$work/result"
 status=$?
 set -e
-device logcat -d -s CloudStack:I GAStackLive:I StackAlignV8:D StackAlignV7:D AndroidRuntime:E >"$work/events"
+device logcat -d -s CloudStack:I CloudReview:I GAStackLive:I StackAlignV8:D StackAlignV7:D AndroidRuntime:E >"$work/events"
 tail -65 "$work/events"
 [[ $status == 0 ]]
-grep -qx 'OK (2 tests)' "$work/result"
+grep -qx 'OK (3 tests)' "$work/result"
 grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
 grep -q 'CHECKS_REJECTED' "$work/events"
 grep -q 'opened lanes=6 ' "$work/events"
 grep -q 'SINK_PASS' "$work/events"
+grep -q 'REVIEW_CHECKED count=5 apply=1' "$work/events"
 echo "Public debug component diagnostic only. No microphone, speaker, release or private-song acceptance."
