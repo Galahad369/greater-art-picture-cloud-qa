@@ -69,7 +69,7 @@ jobs:
     env:
       GA_PROBE_MODE: ${{ github.event_name == 'push' && 'stack-sound' || inputs.mode }}
       # Public app snapshots only. Do not take arbitrary code, media, or APK URLs as inputs.
-      GA_PROBE_SOURCE: ${{ (github.event_name == 'push' || inputs.mode == 'stack-sound') && '09557e255a508796f9fd9c812783183eef67eaa5' || 'f04d3344a6ac2a9c3879474d47fa488313b0f863' }}
+      GA_PROBE_SOURCE: ${{ (github.event_name == 'push' || inputs.mode == 'stack-sound') && '470ebe1c0273b3debdd8da6b19eaac13e4fa0cb6' || 'f04d3344a6ac2a9c3879474d47fa488313b0f863' }}
     steps:
       - name: Read the diagnostic kit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
