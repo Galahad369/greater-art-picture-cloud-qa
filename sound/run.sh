@@ -96,7 +96,8 @@ timeout 300 "$sdk/platform-tools/adb" -s emulator-5554 shell am instrument -w -r
 status=$?
 set -e
 device logcat -d -s CloudStack:I CloudReview:I GAStackLive:I StackAlignV8:D StackAlignV7:D AndroidRuntime:E >"$work/events"
-tail -65 "$work/events"
+# A fixed tail dropped the first automatic fit and the negative controls.
+grep -E 'CloudStack:|CloudReview:|GAStackLive:|AndroidRuntime:' "$work/events" || true
 [[ $status == 0 ]]
 grep -qx 'OK (3 tests)' "$work/result"
 grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
