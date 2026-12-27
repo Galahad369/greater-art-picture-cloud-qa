@@ -9,6 +9,15 @@ import android.provider.MediaStore
 import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.MimeTypes
+import androidx.media3.decoder.DecoderInputBuffer
+import androidx.media3.exoplayer.FormatHolder
+import androidx.media3.exoplayer.source.MediaPeriod
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SampleStream
+import androidx.media3.exoplayer.source.WrappingMediaSource
+import androidx.media3.exoplayer.trackselection.ExoTrackSelection
+import androidx.media3.exoplayer.upstream.Allocator
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -195,8 +204,8 @@ private suspend fun matchedConstant(context: Context, primary: MediaFile, compan
 }
 
 // Only the first two accepted PCM packets from each new stream are needed.
-private class SeekTrace {
-    data class Packet(val frame: Int, val frames: Int, val left: FloatArray)
+private class SeekTrace(private val full: Boolean = false) {
+    data class Packet(val frame: Int, val frames: Int, val left: FloatArray, val right: FloatArray)
     @Volatile private var requested = false
     private var collecting = true
     private val packets = java.util.concurrent.LinkedBlockingQueue<Packet>()
@@ -213,11 +222,11 @@ private class SeekTrace {
         val stride = if (floats) 8 else 4
         val frames = data.remaining() / stride
         val start = data.position()
-        val left = FloatArray(minOf(frames, 1536)) { i ->
-            val index = start + i * stride
+        fun channel(n: Int) = FloatArray(if (full) frames else minOf(frames, 1536)) { i ->
+            val index = start + i * stride + n * (stride / 2)
             if (floats) data.getFloat(index) else data.getShort(index) / 32768f
         }
-        packets.add(Packet(frame, frames, left))
+        packets.add(Packet(frame, frames, channel(0), channel(1)))
         if (packets.size == 2) collecting = false
     }
     fun pair(): List<Packet> {
@@ -298,20 +307,116 @@ private class SinkProbe(context: Context, private val opening: Window? = null, p
         }
 }
 
+// Test-only comparison on the two synthetic WAVs. Watch the PCM before the
+// renderer's decode-only decision, without changing the sink or app sources.
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private class SuffixLab(source: MediaSource, val trims: AtomicInteger) : WrappingMediaSource(source) {
+    override fun createPeriod(id: MediaSource.MediaPeriodId, allocator: Allocator, startPositionUs: Long): MediaPeriod =
+        Period(super.createPeriod(id, allocator, startPositionUs))
+
+    override fun releasePeriod(mediaPeriod: MediaPeriod) = super.releasePeriod((mediaPeriod as Period).child)
+
+    private inner class Period(val child: MediaPeriod) : MediaPeriod by child {
+        private var targetUs = C.TIME_UNSET
+
+        override fun prepare(callback: MediaPeriod.Callback, positionUs: Long) {
+            child.prepare(object : MediaPeriod.Callback {
+                override fun onPrepared(mediaPeriod: MediaPeriod) = callback.onPrepared(this@Period)
+                override fun onContinueLoadingRequested(source: MediaPeriod) =
+                    callback.onContinueLoadingRequested(this@Period)
+            }, positionUs)
+        }
+
+        override fun seekToUs(positionUs: Long): Long {
+            targetUs = child.seekToUs(positionUs)
+            return targetUs
+        }
+
+        override fun selectTracks(selections: Array<out ExoTrackSelection?>, mayRetainStreamFlags: BooleanArray,
+            streams: Array<SampleStream?>, streamResetFlags: BooleanArray, positionUs: Long): Long {
+            val raw = Array<SampleStream?>(streams.size) { (streams[it] as? Probe)?.source }
+            val position = child.selectTracks(selections, mayRetainStreamFlags, raw, streamResetFlags, positionUs)
+            for (i in streams.indices) {
+                val stream = raw[i]
+                if ((streams[i] as? Probe)?.source !== stream) streams[i] = stream?.let { Probe(it) }
+            }
+            return position
+        }
+
+        private inner class Probe(val source: SampleStream) : SampleStream by source {
+            private var rate = 0
+            override fun readData(holder: FormatHolder, buffer: DecoderInputBuffer, flags: Int): Int {
+                val begin = buffer.data?.position() ?: 0
+                val result = source.readData(holder, buffer, flags)
+                if (result == C.RESULT_FORMAT_READ) {
+                    val format = checkNotNull(holder.format)
+                    check(format.sampleMimeType == MimeTypes.AUDIO_RAW && format.channelCount == 2 &&
+                        format.pcmEncoding == C.ENCODING_PCM_FLOAT && format.sampleRate == RATE)
+                    rate = format.sampleRate
+                }
+                if (result != C.RESULT_BUFFER_READ || buffer.isEndOfStream || buffer.timeUs >= targetUs ||
+                    flags and SampleStream.FLAG_OMIT_SAMPLE_DATA != 0) return result
+                val data = checkNotNull(buffer.data)
+                check(rate > 0 && begin == 0 && data.position() % 8 == 0)
+                val frames = data.position() / 8
+                val cut = ((targetUs - buffer.timeUs) * rate + 500000L) / 1000000L
+                if (cut !in 1L until frames.toLong()) return result
+                val from = buffer.timeUs
+                data.flip()
+                data.position(cut.toInt() * 8)
+                data.compact()
+                buffer.timeUs = targetUs
+                if (flags and SampleStream.FLAG_PEEK == 0) trims.incrementAndGet()
+                Log.i(TAG, "TRIM fromUs=$from targetUs=$targetUs frames=$frames cut=$cut flags=$flags kept=${data.position()/8}")
+                return result
+            }
+        }
+    }
+}
+
 class CloudStackSeekTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
 
-    @Test fun bufferedSeekGrid() {
+    @Test fun bufferedSeekGrid() = runGrid(false)
+
+    @Test fun comparePacketSuffix() {
+        val baseline = runCatching { bufferedSeekGrid() }.exceptionOrNull()
+        check(baseline is IllegalStateException &&
+            baseline.message == "Incorrect seek landing: [buffered, buffered, buffered]") {
+            "Baseline did not reproduce the three original failures: $baseline"
+        }
+        Log.i(TAG, "GRID baseline failures reproduced")
+        runGrid(true)
+    }
+
+    private fun runGrid(suffix: Boolean) {
         check(BuildConfig.DEBUG && BuildConfig.STACK_LIVE_OUTPUT)
         val created = mutableListOf<Uri>()
-        val trace = SeekTrace()
+        val trace = SeekTrace(full = suffix)
+        val trims = AtomicInteger()
         val ref = vector()
         val failures = mutableListOf<String>()
         fun inspect(label: String, targetMs: Long, origin: Int, step: Int): Int {
             val (first, second) = trace.pair()
             val target = (targetMs * RATE / 1000).toInt()
             val predicted = origin + ((target - origin + step - 1) / step) * step
+            if (suffix) {
+                val remaining = if (predicted == target) step else predicted - target
+                Log.i(TAG, "SUFFIX $label target=$target actual=${first.frame} frames=${first.frames} next=${second.frame} trims=${trims.get()}")
+                check(first.frame == target && first.frames == remaining && second.frames == step)
+                check(second.frame == first.frame + first.frames)
+                for (packet in listOf(first, second)) {
+                    check(packet.left.size == packet.frames && packet.right.size == packet.frames)
+                    for (i in packet.left.indices) {
+                        val at = packet.frame + i
+                        check(packet.left[i] == ref[at] / 32768f) { "Backing mismatch at $at" }
+                        val pulse = if (at == marker(at / RATE, 0)) .75f else 0f
+                        check(packet.right[i] == pulse) { "Sentinel mismatch at $at" }
+                    }
+                }
+                return first.frames
+            }
             check(first.left.size == 1536 && second.frame == first.frame + first.frames)
             fun error(at: Int): Double {
                 var diff = 0.0
@@ -330,13 +435,21 @@ class CloudStackSeekTest {
             val gridError = error(predicted)
             Log.i(TAG, "GRID $label target=$target actual=${first.frame} step=${first.frames} predicted=$predicted " +
                 "delta=${first.frame - target} targetPower=$expectedError actualPower=$actualError gridPower=$gridError")
+            if (label == "buffered") {
+                check(first.frame == predicted && actualError == 0.0 && expectedError > 1.0) {
+                    "Original packet-boundary fault changed at $target"
+                }
+            }
             if (abs(first.frame - target) >= 48 || expectedError >= .01 || actualError >= .01) failures += label
             return first.frames
         }
         var player: ExoPlayer? = null
         try {
             val slots = List(2) { StackSlot(stage(context, created, ref, 0)) }
-            fun source() = stackLiveSource(context, slots, slots.first().file.path)
+            fun source(): MediaSource {
+                val raw = stackLiveSource(context, slots, slots.first().file.path)
+                return if (suffix) SuffixLab(raw, trims) else raw
+            }
             val anchorMs = 11562L
             val anchor = (anchorMs * RATE / 1000).toInt()
             instrumentation.runOnMainSync {
@@ -351,13 +464,15 @@ class CloudStackSeekTest {
             val main = checkNotNull(player)
             val until = SystemClock.elapsedRealtime() + 15000
             var buffered = 0L
-            while (buffered < 22000L && SystemClock.elapsedRealtime() < until) {
+            val requiredMs = if (suffix) 22062L else 22000L
+            while (buffered < requiredMs && SystemClock.elapsedRealtime() < until) {
                 instrumentation.runOnMainSync { buffered = main.bufferedPosition }
-                if (buffered < 22000L) Thread.sleep(20)
+                if (buffered < requiredMs) Thread.sleep(20)
             }
-            check(buffered >= 22000L) { "Not buffered: $buffered" }
+            check(buffered >= requiredMs) { "Not buffered: $buffered" }
             // Seek one millisecond either side of distinct packet boundaries.
-            for (target in listOf(19000L, 19561L, 20563L)) {
+            val targets = listOf(19000L, 19561L, 20563L)
+            for (target in if (suffix) targets + 21562L else targets) {
                 instrumentation.runOnMainSync {
                     Log.i(TAG, "SEEK targetMs=$target bufferedMs=${main.bufferedPosition} atMs=${main.currentPosition}")
                     check(main.bufferedPosition >= target + 500L)
@@ -366,6 +481,7 @@ class CloudStackSeekTest {
                 }
                 inspect("buffered", target, anchor, step)
             }
+            if (suffix) check(trims.get() == 3)
             instrumentation.runOnMainSync {
                 trace.arm()
                 main.setMediaSource(source(), 19000L)

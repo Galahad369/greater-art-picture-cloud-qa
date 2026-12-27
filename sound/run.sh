@@ -35,7 +35,7 @@ test ! -e "$dest"
 cp "$kit/CloudStackSoundTest.kt" "$dest"
 if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
   # Separate two-lane reproducer. Never report it as the six-lane sound suite.
-  trial=com.local.listentomusic.playback.CloudStackSeekTest#bufferedSeekGrid
+  trial=com.local.listentomusic.playback.CloudStackSeekTest#comparePacketSuffix
   bash gradlew --no-daemon --max-workers=3 -PstackLiveOutput=true :app:assembleDebug :app:assembleDebugAndroidTest
 else
 review=app/src/androidTest/java/com/local/listentomusic/ui/CloudReviewMotionTest.kt
@@ -110,6 +110,8 @@ if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
   grep -qx 'OK (1 test)' "$work/result"
   grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
   grep -q 'SEEK_GRID_EXACT' "$work/events"
+  grep -q 'GRID baseline failures reproduced' "$work/events"
+  [[ $(grep -cF 'SUFFIX buffered ' "$work/events") == 4 ]]
   echo "Isolated seek only. No alignment, release or listening acceptance."
   exit 0
 fi
