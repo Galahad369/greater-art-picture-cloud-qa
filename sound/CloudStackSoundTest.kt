@@ -147,6 +147,9 @@ private class Window(val seconds: IntRange, private val muted: Int? = null) {
             val wanted = reference[start + i] / 32768.0
             energy += wanted * wanted
             val diff = left[i] - wanted
+            if (route == "automatic-suffix" && seconds.first == 19 && i < 1536) {
+                check(abs(diff) <= 1.0 / 32768) { "First backing samples differ at $i" }
+            }
             residual += diff * diff
         }
         val worst = assess(peaks, seconds, muted)
@@ -650,7 +653,14 @@ class CloudStackSoundTest {
         Log.i(TAG, "CHECKS_REJECTED missing extra exact_1ms split_100ms repeated")
     }
 
-    @Test fun backingAndSixLanesAcrossApplyAndSeek() {
+    @Test fun backingAndSixLanesAcrossApplyAndSeek() = runAutomatic(false)
+
+    @Test fun compareAutomaticSeek() {
+        rejectIncorrectDelivery()
+        runAutomatic(true)
+    }
+
+    private fun runAutomatic(compare: Boolean) {
         check(BuildConfig.DEBUG && BuildConfig.STACK_LIVE_OUTPUT)
         val created = mutableListOf<Uri>()
         try {
@@ -669,10 +679,10 @@ class CloudStackSoundTest {
             }.toMap()
             Log.i(TAG, "alignmentMs=${SystemClock.elapsedRealtime() - start}")
             val failures = mutableListOf<String>()
-            fun score(route: String, maps: Map<String, StackAlignment>) {
+            fun score(route: String, maps: Map<String, StackAlignment>, trims: AtomicInteger? = null) {
                 val windows = listOf(Window(1..4), Window(19..19), Window(20..23))
-                val edits = if (route == "automatic") listOf(Window(7..10, muted = 2), Window(13..16)) else emptyList()
-                exercise(files, maps, windows, edits)
+                val edits = if (route == "automatic" || compare) listOf(Window(7..10, muted = 2), Window(13..16)) else emptyList()
+                exercise(files, maps, windows, edits, trims)
                 Log.i(TAG, "route=$route underruns=0")
                 for (window in windows + edits) {
                     try {
@@ -687,6 +697,20 @@ class CloudStackSoundTest {
                 }
             }
             score("automatic", fits)
+            if (compare) {
+                // Same estimates, same edit sequence, no ideal timing substitution.
+                // Preserve and check the original failure, including its exact window.
+                val baseline = failures.toList()
+                val trims = AtomicInteger()
+                score("automatic-suffix", fits, trims)
+                val error = baseline.singleOrNull().orEmpty()
+                val skip = error.removePrefix("automatic 19..19: Noncontiguous PCM: wanted=0 received=").toIntOrNull()
+                check(skip != null && skip in 1..4800) { "Baseline did not isolate the seek error: $baseline" }
+                check(failures == baseline) { "New failures: ${failures.drop(baseline.size)}" }
+                check(trims.get() == 1) { "Missing or repeated trim: ${trims.get()}" }
+                Log.i(TAG, "AUTO_SEEK_PAIR baselineMissFrames=$skip suffixExact=true trims=1")
+                return
+            }
             val known = files.indices.drop(1).associate { i ->
                 files[i].path to StackAlignment(fixtureMs[i].toLong(), 1.0, true)
             }
