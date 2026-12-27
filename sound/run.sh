@@ -101,9 +101,12 @@ tail -65 "$work/events"
 grep -qx 'OK (3 tests)' "$work/result"
 grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
 grep -q 'CHECKS_REJECTED' "$work/events"
+grep -q 'LEAK_REJECTED' "$work/events"
 grep -q 'opened lanes=6 ' "$work/events"
 grep -q 'route=automatic seconds=7..10 markers=20 ' "$work/events"
 grep -q 'route=automatic seconds=13..16 markers=24 ' "$work/events"
+[[ $(grep -cF 'edit=20..23 firstSinkPacketMs=' "$work/events") == 3 ]]
+[[ $(grep -cF 'seconds=19..19 markers=6 ' "$work/events") == 3 ]]
 grep -q 'SINK_PASS' "$work/events"
 grep -q 'REVIEW_CHECKED count=5 apply=1' "$work/events"
 echo "Public debug component diagnostic only. No microphone, speaker, release or private-song acceptance."

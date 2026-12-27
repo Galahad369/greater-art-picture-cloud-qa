@@ -138,7 +138,14 @@ private class Window(val seconds: IntRange, private val muted: Int? = null) {
             residual += diff * diff
         }
         val worst = assess(peaks, seconds, muted)
-        Log.i(TAG, "route=$route seconds=$seconds markers=${peaks.size} worstFrames=$worst errorPower=${residual / energy}")
+        // Missing peaks alone can hide a partially attenuated lane. All other
+        // lanes are silent around this unique sentinel, including the FIR tail.
+        val silentPeak = if (muted == null) 0f else seconds.maxOf { second ->
+            val center = marker(second, muted) - start
+            (center - 64..center + 64).maxOf { abs(right[it]) }
+        }
+        Log.i(TAG, "route=$route seconds=$seconds markers=${peaks.size} worstFrames=$worst errorPower=${residual / energy} muted=$muted silentPeak=$silentPeak")
+        check(silentPeak <= 1f / 32768) { "Muted marker leaked: $silentPeak" }
         check(energy > 0 && residual < .01 * energy) { "Backing differs from independent reference" }
     }
 }
@@ -188,17 +195,17 @@ private suspend fun matchedConstant(context: Context, primary: MediaFile, compan
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-private class SinkProbe(context: Context, val windows: List<Window>) : DefaultRenderersFactory(context) {
+private class SinkProbe(context: Context, private val opening: Window) : DefaultRenderersFactory(context) {
     // The player can queue old audio well ahead of its playhead. Do not score
     // an edited mix until Media3 discards the preceding stream.
-    private data class Edit(val window: Window, val requestedMs: Long)
+    private data class Edit(val window: Window, val landing: Window?, val requestedMs: Long)
     @Volatile private var pendingEdit: Edit? = null
     private var currentEdit: Edit? = null
     private var firstPacket = false
 
-    fun expectAfterReopen(window: Window) {
+    fun expectAfterReopen(window: Window, landing: Window? = null) {
         check(pendingEdit == null) { "Previous edit never flushed" }
-        pendingEdit = Edit(window, SystemClock.elapsedRealtime())
+        pendingEdit = Edit(window, landing, SystemClock.elapsedRealtime())
     }
 
     private fun discardStream() {
@@ -235,8 +242,8 @@ private class SinkProbe(context: Context, val windows: List<Window>) : DefaultRe
                     }
                     pending = null
                     val frame = ((presentationTimeUs - streamOffset) * RATE / 1e6).roundToInt()
-                    for (window in windows) {
-                        window.append(frame, original.duplicate().order(ByteOrder.LITTLE_ENDIAN), encoding == C.ENCODING_PCM_FLOAT)
+                    if (currentEdit == null) {
+                        opening.append(frame, original.duplicate().order(ByteOrder.LITTLE_ENDIAN), encoding == C.ENCODING_PCM_FLOAT)
                     }
                     currentEdit?.let { edit ->
                         if (firstPacket) {
@@ -245,6 +252,7 @@ private class SinkProbe(context: Context, val windows: List<Window>) : DefaultRe
                             firstPacket = false
                         }
                         edit.window.append(frame, original.duplicate().order(ByteOrder.LITTLE_ENDIAN), encoding == C.ENCODING_PCM_FLOAT)
+                        edit.landing?.append(frame, original.duplicate().order(ByteOrder.LITTLE_ENDIAN), encoding == C.ENCODING_PCM_FLOAT)
                     }
                     return true
                 }
@@ -274,6 +282,25 @@ class CloudStackSoundTest {
             check(runCatching { assess(case, span, muted = 2) }.exceptionOrNull() is IllegalStateException)
         }
         check(runCatching { assess(without(2), span) }.exceptionOrNull() is IllegalStateException)
+        // At 40% leakage the unwanted marker is below the peak detector's
+        // threshold. A rejection must come from the silent-slot check itself.
+        fun challengeMute(leak: Float) {
+            val packet = ByteBuffer.allocate(RATE * 8).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(RATE) { packet.putFloat(it * 8, .5f) }
+            for (lane in fixtureMs.indices) {
+                val gain = if (lane == 2) leak else 1f
+                packet.putFloat((marker(1, lane) - RATE) * 8 + 4, .75f * gain / (5 + leak))
+            }
+            val window = Window(1..1, muted = 2)
+            window.append(RATE, packet, true)
+            window.verify(ShortArray(RATE * 2) { 16384 }, "leak-control")
+        }
+        challengeMute(0f)
+        for (leak in listOf(.01f, .4f)) {
+            val fault = runCatching { challengeMute(leak) }.exceptionOrNull()
+            check(fault is IllegalStateException && fault.message.orEmpty().startsWith("Muted marker leaked:"))
+        }
+        Log.i(TAG, "LEAK_REJECTED one_percent forty_percent")
         val rng = Random(661)
         val a = FloatArray(6000) { rng.nextFloat() - .5f }
         fun delayed(n: Int) = FloatArray(a.size) { a.getOrElse(it - n) { 0f } }
@@ -306,7 +333,7 @@ class CloudStackSoundTest {
             Log.i(TAG, "alignmentMs=${SystemClock.elapsedRealtime() - start}")
             val failures = mutableListOf<String>()
             fun score(route: String, maps: Map<String, StackAlignment>) {
-                val windows = listOf(Window(1..4), Window(20..23))
+                val windows = listOf(Window(1..4), Window(19..19), Window(20..23))
                 val edits = if (route == "automatic") listOf(Window(7..10, muted = 2), Window(13..16)) else emptyList()
                 exercise(files, maps, windows, edits)
                 Log.i(TAG, "route=$route underruns=0")
@@ -363,7 +390,7 @@ class CloudStackSoundTest {
             error("Failed to reach $ms ms: position=$position")
         }
         try {
-            val probe = SinkProbe(context, windows)
+            val probe = SinkProbe(context, windows.first())
             instrumentation.runOnMainSync {
                 val main = ExoPlayer.Builder(context, probe).build()
                 player = main
@@ -393,7 +420,10 @@ class CloudStackSoundTest {
                 }
                 awaitPlayback((window.seconds.last + 1) * 1000L + 350)
             }
-            instrumentation.runOnMainSync { checkNotNull(engine).seek(19000L) }
+            instrumentation.runOnMainSync {
+                probe.expectAfterReopen(windows.last(), landing = windows[1])
+                checkNotNull(engine).seek(19000L)
+            }
             awaitPlayback(24350)
         } finally {
             instrumentation.runOnMainSync {
