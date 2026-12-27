@@ -18,6 +18,7 @@ import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.source.WrappingMediaSource
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.Allocator
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -64,7 +65,9 @@ private fun vector(): ShortArray {
     return samples
 }
 
-private fun stage(context: Context, created: MutableList<Uri>, samples: ShortArray, lane: Int): MediaFile {
+private fun stage(context: Context, created: MutableList<Uri>, samples: ShortArray, lane: Int,
+    hz: Int = RATE): MediaFile {
+    require(samples.size == SECONDS * hz && (hz == RATE || lane == 0))
     val name = "probe-${UUID.randomUUID()}.wav"
     val resolver = context.contentResolver
     val store = MediaStore.Downloads.EXTERNAL_CONTENT_URI
@@ -78,7 +81,7 @@ private fun stage(context: Context, created: MutableList<Uri>, samples: ShortArr
     val size = samples.size * 4
     val pcm = ByteBuffer.allocate(44 + size).order(ByteOrder.LITTLE_ENDIAN)
     pcm.put("RIFF".toByteArray()).putInt(36 + size).put("WAVEfmt ".toByteArray())
-        .putInt(16).putShort(1).putShort(2).putInt(RATE).putInt(RATE * 4)
+        .putInt(16).putShort(1).putShort(2).putInt(hz).putInt(hz * 4)
         .putShort(4).putShort(16).put("data".toByteArray()).putInt(size)
     val delta = fixtureMs[lane] * RATE / 1000
     for (i in samples.indices) {
@@ -238,7 +241,8 @@ private class SeekTrace(private val full: Boolean = false) {
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-private class SinkProbe(context: Context, private val opening: Window? = null, private val trace: SeekTrace? = null) : DefaultRenderersFactory(context) {
+private class SinkProbe(context: Context, private val opening: Window? = null, private val trace: SeekTrace? = null,
+    private val hz: Int = RATE) : DefaultRenderersFactory(context) {
     // The player can queue old audio well ahead of its playhead. Do not score
     // an edited mix until Media3 discards the preceding stream.
     private data class Edit(val window: Window, val landing: Window?, val requestedMs: Long)
@@ -272,7 +276,7 @@ private class SinkProbe(context: Context, private val opening: Window? = null, p
                 }
                 override fun configure(audioSinkConfig: AudioSink.AudioSinkConfig) {
                     val f = audioSinkConfig.format
-                    check(f.sampleRate == RATE && f.channelCount == 2)
+                    check(f.sampleRate == hz && f.channelCount == 2)
                     encoding = f.pcmEncoding
                     check(encoding == C.ENCODING_PCM_FLOAT || encoding == C.ENCODING_PCM_16BIT)
                     Log.i(TAG, "input rate=${f.sampleRate} channels=${f.channelCount} encoding=$encoding")
@@ -285,7 +289,7 @@ private class SinkProbe(context: Context, private val opening: Window? = null, p
                         return false
                     }
                     pending = null
-                    val frame = ((presentationTimeUs - streamOffset) * RATE / 1e6).roundToInt()
+                    val frame = ((presentationTimeUs - streamOffset) * hz / 1e6).roundToInt()
                     trace?.accepted(frame, original.duplicate().order(ByteOrder.LITTLE_ENDIAN), encoding == C.ENCODING_PCM_FLOAT)
                     if (currentEdit == null) {
                         opening?.append(frame, original.duplicate().order(ByteOrder.LITTLE_ENDIAN), encoding == C.ENCODING_PCM_FLOAT)
@@ -307,7 +311,7 @@ private class SinkProbe(context: Context, private val opening: Window? = null, p
         }
 }
 
-// Test only: all fixtures are audio-only, 48 kHz stereo float at this boundary.
+// Test only: all fixtures are audio-only, stereo float at this boundary.
 // ProgressiveMediaPeriod seeks its raw SampleQueue to the first packet AT OR
 // AFTER the requested time. Include one WAV packet of look-behind, then retain
 // just its suffix when the target is in the middle. No change to the sink.
@@ -359,7 +363,7 @@ private class SuffixLab(source: MediaSource, val trims: AtomicInteger) : Wrappin
                 if (result == C.RESULT_FORMAT_READ) {
                     val format = checkNotNull(holder.format)
                     check(format.sampleMimeType == MimeTypes.AUDIO_RAW && format.channelCount == 2 &&
-                        format.pcmEncoding == C.ENCODING_PCM_FLOAT && format.sampleRate == RATE)
+                        format.pcmEncoding == C.ENCODING_PCM_FLOAT && format.sampleRate in listOf(44100, RATE))
                     rate = format.sampleRate
                 }
                 if (result != C.RESULT_BUFFER_READ || buffer.isEndOfStream || buffer.timeUs >= targetUs ||
@@ -385,6 +389,89 @@ private class SuffixLab(source: MediaSource, val trims: AtomicInteger) : Wrappin
 class CloudStackSeekTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
+
+    @Test fun bufferedNativeSeeks() {
+        check(BuildConfig.DEBUG && BuildConfig.STACK_LIVE_OUTPUT)
+        val hz = 44100
+        val ref = vector().copyOf(SECONDS * hz)
+        val created = mutableListOf<Uri>()
+        try {
+            val slots = List(2) { StackSlot(stage(context, created, ref, 0, hz)) }
+            for (fix in listOf(false, true)) {
+                val trace = SeekTrace(full = true)
+                val trims = AtomicInteger()
+                lateinit var main: ExoPlayer
+                instrumentation.runOnMainSync {
+                    val source = stackLiveSource(context, slots, slots.first().file.path)
+                    main = ExoPlayer.Builder(context, SinkProbe(context, trace = trace, hz = hz))
+                        .setLoadControl(DefaultLoadControl.Builder().setBackBuffer(5000, true).build()).build()
+                    main.setMediaSource(if (fix) SuffixLab(source, trims) else source)
+                    main.prepare()
+                    main.play()
+                }
+                fun awaitState(condition: () -> Boolean) {
+                    val deadline = SystemClock.elapsedRealtime() + 15000
+                    while (SystemClock.elapsedRealtime() < deadline) {
+                        var done = false
+                        instrumentation.runOnMainSync {
+                            check(main.playerError == null)
+                            done = condition()
+                        }
+                        if (done) return
+                        Thread.sleep(15)
+                    }
+                    error("Timed out waiting for seek state")
+                }
+                try {
+                    val step = hz / 10
+                    val opening = trace.pair().first()
+                    check(opening.frame == 0 && opening.frames == step)
+                    awaitState { main.isPlaying && main.currentPosition >= 1600 && main.bufferedPosition >= 2800 }
+                    for ((index, ms) in listOf(1899L, 2111L, 1925L).withIndex()) {
+                        val rewind = index == 2
+                        instrumentation.runOnMainSync {
+                            val before = main.currentPosition
+                            val delta = ms - before
+                            Log.i(TAG, "NATIVE_CMD fix=$fix from=$before ms=$ms buffered=${main.bufferedPosition}")
+                            check(main.isPlaying && ms < main.bufferedPosition)
+                            check(if (rewind) delta in -499L..-1L else delta in 1L..499L)
+                            if (rewind) main.pause()
+                            trace.arm()
+                            main.seekTo(ms)
+                        }
+                        if (rewind) {
+                            awaitState { main.playbackState == Player.STATE_READY && !main.isPlaying }
+                            instrumentation.runOnMainSync {
+                                check(!main.playWhenReady && main.currentPosition == ms)
+                                main.play()
+                            }
+                        }
+                        val (a, b) = trace.pair()
+                        val target = ((ms * hz + 500) / 1000).toInt()
+                        val next = (target / step + 1) * step
+                        Log.i(TAG, "NATIVE fix=$fix rewind=$rewind ms=$ms want=$target got=${a.frame} count=${a.frames} next=${b.frame}")
+                        check(a.frame == if (fix) target else next)
+                        check(a.frame + a.frames == b.frame && b.frames == step)
+                        check(b.frame == if (fix) next else next + step)
+                        for (packet in listOf(a, b)) {
+                            for (i in packet.left.indices) {
+                                val at = packet.frame + i
+                                check(packet.left[i] == ref[at] / 32768f) { "Wrong native PCM at $at" }
+                                check(packet.right[i] == if (at == marker(at / RATE, 0)) .75f else 0f)
+                            }
+                        }
+                        awaitState { main.isPlaying }
+                    }
+                    check(trims.get() == if (fix) 3 else 0)
+                } finally {
+                    instrumentation.runOnMainSync { main.release() }
+                }
+            }
+            Log.i(TAG, "NATIVE_SEEK_EXACT")
+        } finally {
+            for (uri in created) context.contentResolver.delete(uri, null, null)
+        }
+    }
 
     @Test fun bufferedSeekGrid() = runGrid(false)
 
