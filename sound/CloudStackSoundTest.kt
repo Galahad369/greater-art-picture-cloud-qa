@@ -2,17 +2,23 @@ package com.local.listentomusic.playback
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.ImageFormat
+import android.hardware.HardwareBuffer
+import android.media.ImageReader
 import android.net.Uri
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.MimeTypes
 import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.source.MediaPeriod
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.source.WrappingMediaSource
@@ -392,6 +398,114 @@ private class SuffixLab(source: MediaSource, val trims: AtomicInteger) : Wrappin
 class CloudStackSeekTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
+
+    @Test fun compareWithVideo() {
+        check(BuildConfig.DEBUG && BuildConfig.STACK_LIVE_OUTPUT)
+        val created = mutableListOf<Uri>()
+        val clip = File.createTempFile("seek-visual-", ".mp4", context.cacheDir)
+        try {
+            instrumentation.context.assets.open("ambient-frame-cuts-sdr.mp4").use { input ->
+                clip.outputStream().use { input.copyTo(it) }
+            }
+            val ref = vector()
+            val slots = List(2) { StackSlot(stage(context, created, ref, 0)) }
+            val original = videoSeeks(clip, slots, ref, false)
+            val corrected = videoSeeks(clip, slots, ref, true)
+            check(original == listOf(2400, 2400)) { "Raw packet loss not reproduced: $original" }
+            check(corrected == listOf(0, 0)) { "Wrong buffered landing: $corrected" }
+            Log.i(TAG, "VIDEO_AUDIO_PAIR original=$original corrected=$corrected")
+        } finally {
+            for (uri in created) context.contentResolver.delete(uri, null, null)
+            clip.delete()
+        }
+    }
+
+    // The bundled H.264 clip has no soundtrack. Keep it outside the audio-only wrapper.
+    private fun videoSeeks(clip: File, slots: List<StackSlot>, ref: ShortArray, fix: Boolean): List<Int> {
+        val trace = SeekTrace(full = true)
+        val trims = AtomicInteger()
+        val frames = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+        val rendered = AtomicInteger()
+        val reader = ImageReader.newInstance(1280, 720, ImageFormat.PRIVATE, 4,
+            HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
+        lateinit var main: ExoPlayer
+        var owned: ExoPlayer? = null
+        fun awaitState(condition: () -> Boolean) {
+            val deadline = SystemClock.elapsedRealtime() + 15000
+            while (SystemClock.elapsedRealtime() < deadline) {
+                var done = false
+                instrumentation.runOnMainSync {
+                    check(main.playerError == null) { "Video player: ${main.playerError}" }
+                    done = condition()
+                }
+                if (done) return
+                Thread.sleep(20)
+            }
+            error("Video wait expired: frames=${frames.size} images=${rendered.get()}")
+        }
+        try {
+            instrumentation.runOnMainSync {
+                reader.setOnImageAvailableListener({ r ->
+                    r.acquireLatestImage()?.use { rendered.incrementAndGet() }
+                }, android.os.Handler(android.os.Looper.getMainLooper()))
+                val video = DefaultMediaSourceFactory(context).createMediaSource(MediaItem.fromUri(Uri.fromFile(clip)))
+                val audio = stackLiveSource(context, slots, slots.first().file.path)
+                main = ExoPlayer.Builder(context, SinkProbe(context, trace = trace))
+                    .setLoadControl(DefaultLoadControl.Builder().setBackBuffer(5000, true).build()).build()
+                owned = main
+                main.setVideoSurface(reader.surface)
+                main.setVideoFrameMetadataListener { timeUs, _, format, _ ->
+                    if (format.width == 1280 && format.height == 720) frames.add(timeUs)
+                }
+                main.setMediaSource(MergingMediaSource(video, if (fix) SuffixLab(audio, trims) else audio))
+                main.prepare()
+                main.play()
+            }
+            check(trace.pair().first().frame == 0)
+            awaitState { main.isPlaying && main.bufferedPosition >= 3600 && frames.size >= 4 && rendered.get() >= 2 }
+            return listOf(3050L, 1750L).map { ms ->
+                // Player getters mask a pending pause. Wait for the playback thread too.
+                val paused = java.util.concurrent.CountDownLatch(1)
+                instrumentation.runOnMainSync {
+                    main.pause()
+                    main.createMessage { _, _ -> paused.countDown() }.send()
+                }
+                check(paused.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                awaitState { !main.isPlaying && main.playbackState == Player.STATE_READY }
+                instrumentation.runOnMainSync {
+                    val from = main.currentPosition
+                    Log.i(TAG, "VIDEO_SEEK fix=$fix from=$from want=$ms buffered=${main.bufferedPosition}")
+                    check(ms < main.bufferedPosition && (if (ms == 3050L) from < ms else from > ms))
+                    frames.clear()
+                    trace.arm()
+                    main.seekTo(ms)
+                }
+                awaitState { main.playbackState == Player.STATE_READY && !main.isPlaying && frames.isNotEmpty() }
+                val before = rendered.get()
+                instrumentation.runOnMainSync { main.play() }
+                val (a,b) = trace.pair()
+                awaitState { frames.size >= 5 && rendered.get() >= before + 3 && main.isPlaying }
+                val pts = frames.toList()
+                val error = a.frame - (ms * RATE / 1000).toInt()
+                Log.i(TAG, "VIDEO_PAIR fix=$fix ms=$ms audio=${a.frame} err=$error next=${b.frame} " +
+                    "pts=${pts.take(5)} addedImages=${rendered.get()-before} trims=${trims.get()}")
+                check(abs(pts.first()-ms*1000) <= 33334L && pts.take(5).zipWithNext().all { it.second > it.first })
+                check(a.frame+a.frames == b.frame && b.frames == RATE/10)
+                for (p in listOf(a,b)) for (i in p.left.indices) {
+                    val at = p.frame + i
+                    check(p.left[i] == ref[at] / 32768f)
+                    check(p.right[i] == if (at == marker(at / RATE, 0)) .75f else 0f)
+                }
+                error
+            }.also { check(trims.get() == if (fix) 2 else 0) }
+        } finally {
+            instrumentation.runOnMainSync {
+                owned?.release()
+                reader.setOnImageAvailableListener(null, null)
+                reader.close()
+            }
+        }
+    }
 
     @Test fun bufferedNativeSeeks() {
         check(BuildConfig.DEBUG && BuildConfig.STACK_LIVE_OUTPUT)

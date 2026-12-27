@@ -34,8 +34,8 @@ dest=app/src/androidTest/java/com/local/listentomusic/playback/CloudStackSoundTe
 test ! -e "$dest"
 cp "$kit/CloudStackSoundTest.kt" "$dest"
 if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
-  # One estimate, two playback routes. Native seek grid is pinned at 1d3dfae.
-  trial=com.local.listentomusic.playback.CloudStackSoundTest#compareAutomaticSeek
+  # Automatic six-lane pair at 96b9ab9; this run isolates the video path.
+  trial=com.local.listentomusic.playback.CloudStackSeekTest#compareWithVideo
   if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
     trial=com.local.listentomusic.playback.CloudStackSeekTest#comparePacketSuffix
     trial+=,com.local.listentomusic.playback.CloudStackSoundTest#sixLaneSuffixControl
@@ -127,14 +127,12 @@ if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
   fi
   grep -qx 'OK (1 test)' "$work/result"
   grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
-  grep -q 'LEAK_REJECTED' "$work/events"
-  grep -q 'CHECKS_REJECTED' "$work/events"
-  grep -q 'AUTO_SEEK_PAIR baselineMissFrames=[1-9][0-9]* suffixExact=true trims=1' "$work/events"
-  grep -qF 'automatic 19..19: Noncontiguous PCM: wanted=0 received=' "$work/events"
-  [[ $(grep -cF 'route=automatic-suffix seconds=' "$work/events") == 5 ]]
-  [[ $(grep -cF 'edit=20..23 firstSinkPacketMs=' "$work/events") == 2 ]]
-  grep -q 'edit=20..23 firstSinkPacketMs=[0-9]* frame=912000$' "$work/events"
-  echo "Synthetic paired comparison only. The original automatic seek still fails."
+  grep -qF 'VIDEO_AUDIO_PAIR original=[2400, 2400] corrected=[0, 0]' "$work/events"
+  [[ $(grep -cF 'VIDEO_PAIR fix=false' "$work/events") == 2 ]]
+  [[ $(grep -cF 'VIDEO_PAIR fix=true' "$work/events") == 2 ]]
+  [[ $(grep -cF 'opened lanes=2 rate=48000 frame=0' "$work/events") == 2 ]]
+  [[ $(grep -cF 'opened lanes=2 ' "$work/events") == 2 ]]
+  echo "Synthetic video with separate shared PCM only, not a playback recording."
   exit 0
 fi
 grep -qx 'OK (3 tests)' "$work/result"
