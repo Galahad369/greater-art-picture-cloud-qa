@@ -426,11 +426,16 @@ class CloudStackSeekTest {
                     val step = hz / 10
                     val opening = trace.pair().first()
                     check(opening.frame == 0 && opening.frames == step)
-                    awaitState { main.isPlaying && main.currentPosition >= 1600 && main.bufferedPosition >= 2800 }
-                    for ((index, ms) in listOf(1899L, 2111L, 1925L).withIndex()) {
-                        val rewind = index == 2
+                    // Pick the same within-packet phase on both routes even if
+                    // the runner crosses a fixed timestamp before the seek.
+                    for (phase in listOf(299L, 211L, -175L)) {
+                        val rewind = phase < 0L
+                        awaitState { main.isPlaying && main.currentPosition >= 1600 &&
+                            (rewind || main.bufferedPosition - main.currentPosition >= 500) }
+                        var ms = 0L
                         instrumentation.runOnMainSync {
                             val before = main.currentPosition
+                            ms = before / 100L * 100L + phase
                             val delta = ms - before
                             Log.i(TAG, "NATIVE_CMD fix=$fix from=$before ms=$ms buffered=${main.bufferedPosition}")
                             check(main.isPlaying && ms < main.bufferedPosition)
@@ -442,6 +447,7 @@ class CloudStackSeekTest {
                         if (rewind) {
                             awaitState { main.playbackState == Player.STATE_READY && !main.isPlaying }
                             instrumentation.runOnMainSync {
+                                Log.i(TAG, "NATIVE_PAUSED ready=${main.playWhenReady} position=${main.currentPosition} ms=$ms")
                                 check(!main.playWhenReady && main.currentPosition == ms)
                                 main.play()
                             }
