@@ -307,8 +307,10 @@ private class SinkProbe(context: Context, private val opening: Window? = null, p
         }
 }
 
-// Test-only comparison on the two synthetic WAVs. Watch the PCM before the
-// renderer's decode-only decision, without changing the sink or app sources.
+// Test only: all fixtures are audio-only, 48 kHz stereo float at this boundary.
+// ProgressiveMediaPeriod seeks its raw SampleQueue to the first packet AT OR
+// AFTER the requested time. Include one WAV packet of look-behind, then retain
+// just its suffix when the target is in the middle. No change to the sink.
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private class SuffixLab(source: MediaSource, val trims: AtomicInteger) : WrappingMediaSource(source) {
     override fun createPeriod(id: MediaSource.MediaPeriodId, allocator: Allocator, startPositionUs: Long): MediaPeriod =
@@ -328,7 +330,13 @@ private class SuffixLab(source: MediaSource, val trims: AtomicInteger) : Wrappin
         }
 
         override fun seekToUs(positionUs: Long): Long {
-            targetUs = child.seekToUs(positionUs)
+            val end = child.bufferedPositionUs
+            val buffered = end == C.TIME_END_OF_SOURCE || positionUs < end
+            val request = if (buffered) maxOf(0L, positionUs - 100000L) else positionUs
+            val actual = child.seekToUs(request)
+            check(actual == request) { "Fixture unexpectedly adjusted seek $request to $actual" }
+            targetUs = positionUs
+            Log.i(TAG, "LOOK_BEHIND targetUs=$targetUs requestUs=$request endUs=$end")
             return targetUs
         }
 
@@ -472,7 +480,7 @@ class CloudStackSeekTest {
             check(buffered >= requiredMs) { "Not buffered: $buffered" }
             // Seek one millisecond either side of distinct packet boundaries.
             val targets = listOf(19000L, 19561L, 20563L)
-            for (target in if (suffix) targets + 21562L else targets) {
+            for (target in if (suffix) listOf(19000L, 19163L, 19561L, 20563L, 21562L) else targets) {
                 instrumentation.runOnMainSync {
                     Log.i(TAG, "SEEK targetMs=$target bufferedMs=${main.bufferedPosition} atMs=${main.currentPosition}")
                     check(main.bufferedPosition >= target + 500L)
@@ -481,7 +489,7 @@ class CloudStackSeekTest {
                 }
                 inspect("buffered", target, anchor, step)
             }
-            if (suffix) check(trims.get() == 3)
+            if (suffix) check(trims.get() == 4)
             instrumentation.runOnMainSync {
                 trace.arm()
                 main.setMediaSource(source(), 19000L)
@@ -603,8 +611,32 @@ class CloudStackSoundTest {
         }
     }
 
+    // Isolate delivery from the estimator. Use the distinct six-lane fixtures
+    // and the same mute/unmute and seek commands as the automatic route.
+    @Test fun sixLaneSuffixControl() {
+        check(BuildConfig.DEBUG && BuildConfig.STACK_LIVE_OUTPUT)
+        rejectIncorrectDelivery()
+        val created = mutableListOf<Uri>()
+        try {
+            val ref = vector()
+            val files = fixtureMs.indices.map { stage(context, created, ref, it) }
+            val map = files.indices.drop(1).associate { i ->
+                files[i].path to StackAlignment(fixtureMs[i].toLong(), 1.0, true)
+            }
+            val windows = listOf(Window(1..4), Window(19..19), Window(20..23))
+            val edits = listOf(Window(7..10, muted = 2), Window(13..16))
+            val trims = AtomicInteger()
+            exercise(files, map, windows, edits, trims)
+            for (window in windows + edits) window.verify(ref, "suffix-control")
+            check(trims.get() == 1) { "Did not exercise exactly one partial packet: ${trims.get()}" }
+            Log.i(TAG, "SIX_SUFFIX_EXACT controls=known_offsets underruns=0 trims=1")
+        } finally {
+            for (uri in created) context.contentResolver.delete(uri, null, null)
+        }
+    }
+
     private fun exercise(files: List<MediaFile>, fits: Map<String, StackAlignment>, windows: List<Window>,
-        edits: List<Window>) {
+        edits: List<Window>, trims: AtomicInteger? = null) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val underruns = AtomicInteger()
         var engine: StackPlaybackCoordinator? = null
@@ -630,7 +662,12 @@ class CloudStackSoundTest {
             instrumentation.runOnMainSync {
                 val main = ExoPlayer.Builder(context, probe).build()
                 player = main
-                val coordinator = StackPlaybackCoordinator(context, main, scope) { engine?.applyVolumes(1f) }
+                val playback = if (trims == null) main else object : ExoPlayer by main {
+                    override fun setMediaSource(mediaSource: MediaSource, startPositionMs: Long) {
+                        main.setMediaSource(SuffixLab(mediaSource, trims), startPositionMs)
+                    }
+                }
+                val coordinator = StackPlaybackCoordinator(context, playback, scope) { engine?.applyVolumes(1f) }
                 engine = coordinator
                 main.addAnalyticsListener(object : AnalyticsListener {
                     override fun onAudioUnderrun(eventTime: AnalyticsListener.EventTime, bufferSize: Int,
@@ -657,6 +694,9 @@ class CloudStackSoundTest {
                 awaitPlayback((window.seconds.last + 1) * 1000L + 350)
             }
             instrumentation.runOnMainSync {
+                if (trims != null) {
+                    check(trims.get() == 0 && checkNotNull(player).bufferedPosition >= 19500L)
+                }
                 probe.expectAfterReopen(windows.last(), landing = windows[1])
                 checkNotNull(engine).seek(19000L)
             }

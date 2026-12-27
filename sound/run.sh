@@ -34,8 +34,9 @@ dest=app/src/androidTest/java/com/local/listentomusic/playback/CloudStackSoundTe
 test ! -e "$dest"
 cp "$kit/CloudStackSoundTest.kt" "$dest"
 if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
-  # Separate two-lane reproducer. Never report it as the six-lane sound suite.
+  # Two-lane comparison and distinct six-lane control, not automatic fitting.
   trial=com.local.listentomusic.playback.CloudStackSeekTest#comparePacketSuffix
+  trial+=,com.local.listentomusic.playback.CloudStackSoundTest#sixLaneSuffixControl
   bash gradlew --no-daemon --max-workers=3 -PstackLiveOutput=true :app:assembleDebug :app:assembleDebugAndroidTest
 else
 review=app/src/androidTest/java/com/local/listentomusic/ui/CloudReviewMotionTest.kt
@@ -107,12 +108,17 @@ device logcat -d -s CloudStack:I CloudReview:I GAStackLive:I StackAlignV8:D Stac
 grep -E 'CloudStack:|CloudReview:|GAStackLive:|AndroidRuntime:' "$work/events" || true
 [[ $status == 0 ]]
 if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
-  grep -qx 'OK (1 test)' "$work/result"
+  grep -qx 'OK (2 tests)' "$work/result"
   grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
   grep -q 'SEEK_GRID_EXACT' "$work/events"
   grep -q 'GRID baseline failures reproduced' "$work/events"
-  [[ $(grep -cF 'SUFFIX buffered ' "$work/events") == 4 ]]
-  echo "Isolated seek only. No alignment, release or listening acceptance."
+  [[ $(grep -cF 'SUFFIX buffered ' "$work/events") == 5 ]]
+  grep -q 'LEAK_REJECTED' "$work/events"
+  grep -q 'CHECKS_REJECTED' "$work/events"
+  grep -q 'SIX_SUFFIX_EXACT' "$work/events"
+  grep -q 'edit=20..23 firstSinkPacketMs=[0-9]* frame=912000$' "$work/events"
+  [[ $(grep -cF 'route=suffix-control seconds=' "$work/events") == 5 ]]
+  echo "Synthetic seek controls only. No automatic alignment, release or listening acceptance."
   exit 0
 fi
 grep -qx 'OK (3 tests)' "$work/result"
