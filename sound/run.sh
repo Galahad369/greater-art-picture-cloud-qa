@@ -33,6 +33,11 @@ grep -Fx "$avd" "$work/devices"
 dest=app/src/androidTest/java/com/local/listentomusic/playback/CloudStackSoundTest.kt
 test ! -e "$dest"
 cp "$kit/CloudStackSoundTest.kt" "$dest"
+if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
+  # Separate two-lane reproducer. Never report it as the six-lane sound suite.
+  trial=com.local.listentomusic.playback.CloudStackSeekTest#bufferedSeekGrid
+  bash gradlew --no-daemon --max-workers=3 -PstackLiveOutput=true :app:assembleDebug :app:assembleDebugAndroidTest
+else
 review=app/src/androidTest/java/com/local/listentomusic/ui/CloudReviewMotionTest.kt
 test ! -e "$review"
 cp "$kit/CloudReviewMotionTest.kt" "$review"
@@ -54,6 +59,7 @@ for name in sys.argv[1:]:
         raise SystemExit(f"Missing, skipped or failed test: {name}")
     print(f"HOST {name} passed={len(cases)}")
 PY
+fi
 git diff --exit-code -- app/src/main
 awk '/^MemAvailable:/ {print; exit ($2 < 5242880)}' /proc/meminfo
 "$sdk/emulator/emulator" -avd "$avd" -port 5554 -accel on -cores 3 -memory 4096 -gpu software \
@@ -76,6 +82,7 @@ done
 [[ $(device shell getprop ro.build.version.sdk | tr -d '\r') == 36 ]]
 device shell wm dismiss-keyguard
 pkg=com.local.listentomusic
+trial=${trial:-"$pkg.playback.CloudStackSoundTest,$pkg.ui.CloudReviewMotionTest"}
 install_checked() {
   local file=$1 id=$2 installed expected actual
   device install "$file"
@@ -91,7 +98,7 @@ install_checked app/build/outputs/apk/androidTest/debug/app-debug-androidTest.ap
 # The app creates its own test rows via MediaStore; no permission changes or recorder.
 set +e
 timeout 300 "$sdk/platform-tools/adb" -s emulator-5554 shell am instrument -w -r \
-  -e class "$pkg.playback.CloudStackSoundTest,$pkg.ui.CloudReviewMotionTest" "$pkg.test/androidx.test.runner.AndroidJUnitRunner" \
+  -e class "$trial" "$pkg.test/androidx.test.runner.AndroidJUnitRunner" \
   | tr -d '\r' | tee "$work/result"
 status=$?
 set -e
@@ -99,6 +106,13 @@ device logcat -d -s CloudStack:I CloudReview:I GAStackLive:I StackAlignV8:D Stac
 # A fixed tail dropped the first automatic fit and the negative controls.
 grep -E 'CloudStack:|CloudReview:|GAStackLive:|AndroidRuntime:' "$work/events" || true
 [[ $status == 0 ]]
+if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
+  grep -qx 'OK (1 test)' "$work/result"
+  grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
+  grep -q 'SEEK_GRID_EXACT' "$work/events"
+  echo "Isolated seek only. No alignment, release or listening acceptance."
+  exit 0
+fi
 grep -qx 'OK (3 tests)' "$work/result"
 grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
 grep -q 'CHECKS_REJECTED' "$work/events"

@@ -1,9 +1,9 @@
 name: Greater Art synthetic checks
-run-name: Greater Art · ${{ github.event_name == 'push' && 'stack-sound' || inputs.mode }}
+run-name: Greater Art · ${{ github.event_name == 'push' && github.ref_name || inputs.mode }}
 
 on:
   push:
-    branches: [qa/stack-sound]
+    branches: [qa/stack-sound, qa/stack-seek]
   workflow_dispatch:
     inputs:
       mode:
@@ -88,7 +88,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Run the API 36 Stack sound diagnostic
+      - name: Run the API 36 Stack diagnostic
         if: env.GA_PROBE_MODE == 'stack-sound'
         run: bash cloud-probe/sound/run.sh
       - name: Run the API 36 synthetic picture diagnostic
