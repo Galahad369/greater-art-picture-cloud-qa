@@ -34,8 +34,8 @@ dest=app/src/androidTest/java/com/local/listentomusic/playback/CloudStackSoundTe
 test ! -e "$dest"
 cp "$kit/CloudStackSoundTest.kt" "$dest"
 if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
-  # Automatic six-lane pair at 96b9ab9; this run isolates the video path.
-  trial=com.local.listentomusic.playback.CloudStackSeekTest#compareWithVideo
+  # Video comparison at 5bb4dcd. Challenge loss of the seek target from the back buffer.
+  trial=com.local.listentomusic.playback.CloudStackSeekTest#evictedNativeRewind
   if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
     trial=com.local.listentomusic.playback.CloudStackSeekTest#comparePacketSuffix
     trial+=,com.local.listentomusic.playback.CloudStackSoundTest#sixLaneSuffixControl
@@ -127,12 +127,12 @@ if [[ $GITHUB_REF_NAME == qa/stack-seek ]]; then
   fi
   grep -qx 'OK (1 test)' "$work/result"
   grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
-  grep -qF 'VIDEO_AUDIO_PAIR original=[2400, 2400] corrected=[0, 0]' "$work/events"
-  [[ $(grep -cF 'VIDEO_PAIR fix=false' "$work/events") == 2 ]]
-  [[ $(grep -cF 'VIDEO_PAIR fix=true' "$work/events") == 2 ]]
-  [[ $(grep -cF 'opened lanes=2 rate=48000 frame=0' "$work/events") == 2 ]]
-  [[ $(grep -cF 'opened lanes=2 ' "$work/events") == 2 ]]
-  echo "Synthetic video with separate shared PCM only, not a playback recording."
+  grep -qF 'EVICT_SEEK_EXACT' "$work/events"
+  grep -qF 'EVICT_PAIR fix=false target=44144 pts=44144 source=44144' "$work/events"
+  grep -qF 'EVICT_PAIR fix=true target=44144 pts=44144 source=44144' "$work/events"
+  [[ $(grep -cF 'opened lanes=2 rate=44100 frame=0' "$work/events") == 2 ]]
+  [[ $(grep -cF 'opened lanes=2 rate=44100 frame=' "$work/events") == 4 ]]
+  echo "Synthetic long rewind with reopened source; not a recording or listening test."
   exit 0
 fi
 grep -qx 'OK (3 tests)' "$work/result"

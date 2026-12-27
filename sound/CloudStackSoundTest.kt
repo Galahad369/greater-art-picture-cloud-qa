@@ -507,8 +507,13 @@ class CloudStackSeekTest {
         }
     }
 
-    @Test fun bufferedNativeSeeks() {
+    @Test fun bufferedNativeSeeks() = nativeSeeks(false)
+
+    @Test fun evictedNativeRewind() = nativeSeeks(true)
+
+    private fun nativeSeeks(evicted: Boolean) {
         check(BuildConfig.DEBUG && BuildConfig.STACK_LIVE_OUTPUT)
+        val landings = mutableListOf<Pair<Int,Int>>()
         val hz = 44100
         val ref = vector().copyOf(SECONDS * hz)
         val created = mutableListOf<Uri>()
@@ -527,7 +532,7 @@ class CloudStackSeekTest {
                     main.play()
                 }
                 fun awaitState(condition: () -> Boolean) {
-                    val deadline = SystemClock.elapsedRealtime() + 15000
+                    val deadline = SystemClock.elapsedRealtime() + (if (evicted) 45000 else 15000)
                     while (SystemClock.elapsedRealtime() < deadline) {
                         var done = false
                         instrumentation.runOnMainSync {
@@ -543,6 +548,34 @@ class CloudStackSeekTest {
                     val step = hz / 10
                     val opening = trace.pair().first()
                     check(opening.frame == 0 && opening.frames == step)
+                    if (evicted) {
+                        // Entire source loaded, but the first second has left the 5 s back buffer.
+                        awaitState { main.isPlaying && main.currentPosition >= 8000 &&
+                            main.bufferedPosition >= SECONDS * 1000L - 100 }
+                        val ms = 1001L
+                        instrumentation.runOnMainSync {
+                            val from = main.currentPosition
+                            Log.i(TAG, "EVICT_CMD fix=$fix from=$from buffered=${main.bufferedPosition}")
+                            check(from - ms > 5000 && main.isPlaying)
+                            trace.arm()
+                            main.seekTo(ms)
+                        }
+                        val (a,b) = trace.pair()
+                        val target = ((ms * hz + 500) / 1000).toInt()
+                        val source = (target-2*step..target+2*step).single { start ->
+                            (0 until 64).all { a.left[it] == ref[start+it] / 32768f }
+                        }
+                        Log.i(TAG, "EVICT_PAIR fix=$fix target=$target pts=${a.frame} source=$source " +
+                            "count=${a.frames} next=${b.frame} trims=${trims.get()}")
+                        check(a.frame+a.frames == b.frame && b.frames == step)
+                        for (p in listOf(a,b)) for (i in p.left.indices) {
+                            val at = source + p.frame - a.frame + i
+                            check(p.left[i] == ref[at] / 32768f)
+                            check(p.right[i] == if (at == marker(at / RATE, 0)) .75f else 0f)
+                        }
+                        landings.add((source - target) to (a.frame - target))
+                        continue
+                    }
                     // Pick the same within-packet phase on both routes even if
                     // the runner crosses a fixed timestamp before the seek.
                     for (phase in listOf(299L, 211L, -175L)) {
@@ -590,7 +623,8 @@ class CloudStackSeekTest {
                     instrumentation.runOnMainSync { main.release() }
                 }
             }
-            Log.i(TAG, "NATIVE_SEEK_EXACT")
+            if (evicted) check(landings == listOf(0 to 0, 0 to 0)) { "Missed evicted packet: $landings" }
+            Log.i(TAG, if (evicted) "EVICT_SEEK_EXACT" else "NATIVE_SEEK_EXACT")
         } finally {
             for (uri in created) context.contentResolver.delete(uri, null, null)
         }
