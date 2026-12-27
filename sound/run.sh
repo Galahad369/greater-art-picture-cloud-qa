@@ -36,7 +36,8 @@ cp "$kit/CloudStackSoundTest.kt" "$dest"
 review=app/src/androidTest/java/com/local/listentomusic/ui/CloudReviewMotionTest.kt
 test ! -e "$review"
 cp "$kit/CloudReviewMotionTest.kt" "$review"
-tests=(StackAlignmentTest StackInstrumentTest StackLiveMixTest StackLiveTimingTest StackPcmWaitTest PcmWindowMixerTest StackSidePcmTest)
+tests=(StackAlignmentTest StackInstrumentTest StackLiveMixTest StackLiveTimingTest StackPcmWaitTest PcmWindowMixerTest StackSidePcmTest
+       StackClockPcmChallengeTest StackNativeRateTest StackQueueTest)
 filters=()
 for name in "${tests[@]}"; do filters+=(--tests "com.local.listentomusic.playback.$name"); done
 bash gradlew --no-daemon --max-workers=3 -PstackLiveOutput=true :app:testDebugUnitTest "${filters[@]}" \
@@ -101,6 +102,8 @@ grep -qx 'OK (3 tests)' "$work/result"
 grep -qx 'INSTRUMENTATION_CODE: -1' "$work/result"
 grep -q 'CHECKS_REJECTED' "$work/events"
 grep -q 'opened lanes=6 ' "$work/events"
+grep -q 'route=automatic seconds=7..10 markers=20 ' "$work/events"
+grep -q 'route=automatic seconds=13..16 markers=24 ' "$work/events"
 grep -q 'SINK_PASS' "$work/events"
 grep -q 'REVIEW_CHECKED count=5 apply=1' "$work/events"
 echo "Public debug component diagnostic only. No microphone, speaker, release or private-song acceptance."

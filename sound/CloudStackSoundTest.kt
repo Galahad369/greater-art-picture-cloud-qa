@@ -85,8 +85,8 @@ private fun stage(context: Context, created: MutableList<Uri>, samples: ShortArr
 }
 
 // Score the submitted sample sequence, not the player position or the saved map.
-private fun assess(observed: List<Int>, seconds: IntRange): Int {
-    val expected = seconds.flatMap { s -> fixtureMs.indices.map { marker(s, it) } }
+private fun assess(observed: List<Int>, seconds: IntRange, muted: Int? = null): Int {
+    val expected = seconds.flatMap { s -> fixtureMs.indices.filter { it != muted }.map { marker(s, it) } }
     check(observed.size == expected.size) { "Missing or extra lane marker: ${observed.size}/${expected.size}" }
     val worst = observed.indices.maxOf { abs(observed[it] - expected[it]) }
     check(worst * 1000 < RATE) { "Worst marker error: $worst frames" }
@@ -95,7 +95,7 @@ private fun assess(observed: List<Int>, seconds: IntRange): Int {
 
 // AudioSink may accept only part of a buffer, then request the same buffer again.
 // Observe one complete packet on acceptance. No recorder or device permissions.
-private class Window(val seconds: IntRange) {
+private class Window(val seconds: IntRange, private val muted: Int? = null) {
     private val start = seconds.first * RATE
     private val left = FloatArray(seconds.count() * RATE)
     private val right = FloatArray(left.size)
@@ -120,13 +120,14 @@ private class Window(val seconds: IntRange) {
         check(error == null) { error.orEmpty() }
         check(next == left.size) { "Insufficient PCM: $next/${left.size}" }
         val peaks = ArrayList<Int>()
+        val markerGain = .75f / if (muted == null) 6 else 5
         var gap = 0
         var energy = 0.0
         var residual = 0.0
         for (i in left.indices) {
             check(left[i].isFinite() && right[i].isFinite())
             if (abs(right[i]) > .06f) {
-                check(abs(right[i] - .125f) < .02f) { "Wrong marker gain at ${start + i}" }
+                check(abs(right[i] - markerGain) < .02f) { "Wrong marker gain at ${start + i}" }
                 peaks += start + i
             }
             gap = if (left[i] == 0f) gap + 1 else 0
@@ -136,7 +137,7 @@ private class Window(val seconds: IntRange) {
             val diff = left[i] - wanted
             residual += diff * diff
         }
-        val worst = assess(peaks, seconds)
+        val worst = assess(peaks, seconds, muted)
         Log.i(TAG, "route=$route seconds=$seconds markers=${peaks.size} worstFrames=$worst errorPower=${residual / energy}")
         check(energy > 0 && residual < .01 * energy) { "Backing differs from independent reference" }
     }
@@ -188,6 +189,25 @@ private suspend fun matchedConstant(context: Context, primary: MediaFile, compan
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private class SinkProbe(context: Context, val windows: List<Window>) : DefaultRenderersFactory(context) {
+    // The player can queue old audio well ahead of its playhead. Do not score
+    // an edited mix until Media3 discards the preceding stream.
+    private data class Edit(val window: Window, val requestedMs: Long)
+    @Volatile private var pendingEdit: Edit? = null
+    private var currentEdit: Edit? = null
+    private var firstPacket = false
+
+    fun expectAfterReopen(window: Window) {
+        check(pendingEdit == null) { "Previous edit never flushed" }
+        pendingEdit = Edit(window, SystemClock.elapsedRealtime())
+    }
+
+    private fun discardStream() {
+        val edit = pendingEdit ?: return
+        currentEdit = edit
+        firstPacket = true
+        pendingEdit = null
+    }
+
     override fun buildAudioSink(context: Context, enableFloatOutput: Boolean,
         enableAudioTrackPlaybackParams: Boolean): AudioSink? =
         super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)?.let { sink ->
@@ -218,10 +238,18 @@ private class SinkProbe(context: Context, val windows: List<Window>) : DefaultRe
                     for (window in windows) {
                         window.append(frame, original.duplicate().order(ByteOrder.LITTLE_ENDIAN), encoding == C.ENCODING_PCM_FLOAT)
                     }
+                    currentEdit?.let { edit ->
+                        if (firstPacket) {
+                            val wait = SystemClock.elapsedRealtime() - edit.requestedMs
+                            Log.i(TAG, "edit=${edit.window.seconds} firstSinkPacketMs=$wait frame=$frame")
+                            firstPacket = false
+                        }
+                        edit.window.append(frame, original.duplicate().order(ByteOrder.LITTLE_ENDIAN), encoding == C.ENCODING_PCM_FLOAT)
+                    }
                     return true
                 }
-                override fun flush() { pending = null; super.flush() }
-                override fun reset() { pending = null; super.reset() }
+                override fun flush() { pending = null; super.flush(); discardStream() }
+                override fun reset() { pending = null; super.reset(); discardStream() }
             }
         }
 }
@@ -240,6 +268,12 @@ class CloudStackSoundTest {
             events.mapIndexed { i, f -> if (i == 7) f - 4800 else f },
             events.take(6) + events.take(6) + events.drop(12))
         for (case in wrong) check(runCatching { assess(case, span) }.exceptionOrNull() is IllegalStateException)
+        fun without(lane: Int) = events.filterIndexed { i, _ -> i % 6 != lane }
+        check(assess(without(2), span, muted = 2) == 0)
+        for (case in listOf(events, without(1))) {
+            check(runCatching { assess(case, span, muted = 2) }.exceptionOrNull() is IllegalStateException)
+        }
+        check(runCatching { assess(without(2), span) }.exceptionOrNull() is IllegalStateException)
         val rng = Random(661)
         val a = FloatArray(6000) { rng.nextFloat() - .5f }
         fun delayed(n: Int) = FloatArray(a.size) { a.getOrElse(it - n) { 0f } }
@@ -273,9 +307,10 @@ class CloudStackSoundTest {
             val failures = mutableListOf<String>()
             fun score(route: String, maps: Map<String, StackAlignment>) {
                 val windows = listOf(Window(1..4), Window(20..23))
-                exercise(files, maps, windows)
+                val edits = if (route == "automatic") listOf(Window(7..10, muted = 2), Window(13..16)) else emptyList()
+                exercise(files, maps, windows, edits)
                 Log.i(TAG, "route=$route underruns=0")
-                for (window in windows) {
+                for (window in windows + edits) {
                     try {
                         window.verify(reference, route)
                     } catch (failure: IllegalStateException) {
@@ -305,7 +340,8 @@ class CloudStackSoundTest {
         }
     }
 
-    private fun exercise(files: List<MediaFile>, fits: Map<String, StackAlignment>, windows: List<Window>) {
+    private fun exercise(files: List<MediaFile>, fits: Map<String, StackAlignment>, windows: List<Window>,
+        edits: List<Window>) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val underruns = AtomicInteger()
         var engine: StackPlaybackCoordinator? = null
@@ -327,8 +363,9 @@ class CloudStackSoundTest {
             error("Failed to reach $ms ms: position=$position")
         }
         try {
+            val probe = SinkProbe(context, windows)
             instrumentation.runOnMainSync {
-                val main = ExoPlayer.Builder(context, SinkProbe(context, windows)).build()
+                val main = ExoPlayer.Builder(context, probe).build()
                 player = main
                 val coordinator = StackPlaybackCoordinator(context, main, scope) { engine?.applyVolumes(1f) }
                 engine = coordinator
@@ -349,6 +386,13 @@ class CloudStackSoundTest {
                 coordinator.setAlignments(fits, fromReview = true)
             }
             awaitPlayback(5350)
+            for (window in edits) {
+                instrumentation.runOnMainSync {
+                    probe.expectAfterReopen(window)
+                    checkNotNull(engine).toggleMute(files[2].path)
+                }
+                awaitPlayback((window.seconds.last + 1) * 1000L + 350)
+            }
             instrumentation.runOnMainSync { checkNotNull(engine).seek(19000L) }
             awaitPlayback(24350)
         } finally {
